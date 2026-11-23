@@ -1440,6 +1440,11 @@ def plot_3dspline_residuals(combdataobj, overwrite = False):
             _e = combdataobj.noise[(l * 2048):((l + 1) * 2048), :][where_finite]
             _sm = star_model[(l * 2048):((l + 1) * 2048), :][where_finite]
             _si = subtracted_im[(l * 2048):((l + 1) * 2048), :][where_finite]
+            if np.size(_d) == 0:
+                # No valid pixel in this slice of this file (e.g. all masked by the charge transfer mask): nothing to
+                # plot, and the percentiles below would fail on an empty array.
+                print(f"plot_3dspline_residuals: file {l}, slice {slice_id}: no valid pixels, skipped")
+                continue
 
             mad_sm = median_abs_deviation(_si)
 
