@@ -116,6 +116,64 @@ def create_BreadsPSF(spline3d_filename, x_vec, y_vec, wv_sampling,basename=None,
 def merge_breadspsfs(breadsPSF_basename_init, J1757132_breadsPSF_basename,breadsPSF_combined_init_basename, spline3d_filename_combined,
                      x_vec, y_vec, wv_sampling,
                      mask_charge_transfer_radius=0,dist_mask=None,numthreads=1,overwrite = False):
+    """
+    Merge the BreadsPSF of a bright star with the BreadsPSF of a faint star into a single BreadsPSF.
+
+    The faint star (e.g., J1757132) sets the flux reference: its core is not saturated and its BreadsPSF is calibrated in
+    absolute flux with a CALSPEC spectrum. The bright star (e.g. HD163466) has a much higher S/N in the wings of the PSF,
+    but its core is affected by saturation and charge transfer. The merged PSF keeps the core of the faint star and
+    extends it with the wings of the bright star.
+
+    The merge is done on the 3D spline parameters (both BreadsPSFs must have the same spline basis and nodes), at the
+    node positions, in coordinates scaled to the reference wavelength (u = x * WV_REF / wavelength):
+
+    1. The bright star parameters are scaled to the faint star ones by a weighted least-squares fit (weights
+       1 / (err_faint^2 + err_bright^2)) on the nodes where both are finite, within |u_x|, |u_y| < dist_mask and outside
+       the charge transfer region. One scaling factor is fitted per wavelength node, because the ratio of the two
+       PSFs changes with wavelength (e.g. the bright star BreadsPSF is not normalized by the stellar spectrum). The
+       factors are saved in the BREADS header (MRGSCL0, MRGSCL1, ...).
+    2. The bright star is dropped in the charge transfer region: |u_x| <= mask_charge_transfer_radius (a strip over
+       all u_y) or r <= 2 * mask_charge_transfer_radius.
+    3. The faint star is dropped outside the box |u_x| <= dist_mask, |u_y| <= dist_mask, except in the strip
+       |u_x| < mask_charge_transfer_radius, where it is the only star left.
+    4. The two are combined node by node with an inverse-variance weighted mean (parameters, errors and model errors).
+    5. The merged spline is evaluated on the (x_vec, y_vec, wv_sampling) grid.
+
+    Nothing is done if the merged BreadsPSF already exists and overwrite is False.
+
+    Parameters
+    ----------
+    breadsPSF_basename_init : str
+        BreadsPSF of the bright star. A bare file name is looked for in $BREADS_DATA/BreadsPSF; a full path is used
+        as is. Its X and Y grid are used for the merged BreadsPSF.
+    J1757132_breadsPSF_basename : str
+        BreadsPSF of the faint star (flux reference), same convention for the path.
+    breadsPSF_combined_init_basename : str
+        Output merged BreadsPSF, same convention for the path. A .gif preview is saved next to it.
+    spline3d_filename_combined : str
+        Output file for the merged 3D spline (SPLINE_PARAS0, SPLINE_PARAS0_ERR, SPLINE_PARAS0_MERR, WV_NODES, X_NODES,
+        Y_NODES, BREADS), in the format of a 3D spline file of the utility folder so it can be evaluated like one.
+        Two preview plots of the merge (_combination_cut_preview.png and _combination_im_preview.png) are saved in
+        its folder.
+    x_vec, y_vec : np.ndarray
+        Grid on which the merged spline is evaluated (arcsec). Should match the X and Y grid of the bright star
+        BreadsPSF.
+    wv_sampling : np.ndarray
+        Wavelengths at which the merged spline is evaluated (micron).
+    mask_charge_transfer_radius : float
+        Size of the charge transfer region in scaled coordinates (arcsec), see steps 2 and 3. Default 0 (no mask).
+    dist_mask : float or None
+        Half-width of the box where the faint star is used, in scaled coordinates (arcsec). Default: the largest |X|
+        of the faint star BreadsPSF grid.
+    numthreads : int
+        Number of processes used to evaluate the merged spline.
+    overwrite : bool
+        Recompute the merged BreadsPSF even if it exists.
+
+    Returns
+    -------
+    None. The merged BreadsPSF and the merged 3D spline are written to disk.
+    """
     BREADS_DATA_ENV = os.getenv('BREADS_DATA')
     breadsPSF_combined_init_path = os.path.join(BREADS_DATA_ENV, "BreadsPSF", breadsPSF_combined_init_basename)
     utils_dir = os.path.dirname(spline3d_filename_combined)
@@ -165,21 +223,33 @@ def merge_breadspsfs(breadsPSF_basename_init, J1757132_breadsPSF_basename,breads
         xx = np.tile(xx[None, :, :], (2,2,np.size(wv_pos1), 1, 1))
         yy = np.tile(yy[None, :, :], (2,2,np.size(wv_pos1), 1, 1))
         rr = np.tile(rr[None, :, :], (2,2,np.size(wv_pos1), 1, 1))
-        where_good = np.where(np.isfinite(spline3d_paras0) & np.isfinite(spline3d_paras1) & np.isfinite(spline3d_paras_err0) & (spline3d_paras_err0>1e7)&
-                              np.isfinite(spline3d_paras_err1) & (np.abs(xx) < dist_mask) & (np.abs(yy) < dist_mask) &
-                              (np.abs(xx) >= mask_charge_transfer_radius) & np.abs(rr >= (2 * mask_charge_transfer_radius)))
+        # Parameters used to fit the scaling of the bright star to the faint star: finite in both, inside the box
+        # where the faint star is used, outside the charge transfer region
+        good = (np.isfinite(spline3d_paras0) & np.isfinite(spline3d_paras1)
+                & np.isfinite(spline3d_paras_err0) & np.isfinite(spline3d_paras_err1)
+                & (np.abs(xx) < dist_mask) & (np.abs(yy) < dist_mask)
+                & (np.abs(xx) >= mask_charge_transfer_radius) & (rr >= 2 * mask_charge_transfer_radius))
 
-        lower = np.percentile(spline3d_paras_err0[where_good], 0.01)
-        err0 =  np.clip(spline3d_paras_err0[where_good], a_min=lower, a_max=None)
-        lower = np.percentile(spline3d_paras_err1[where_good], 0.01)
-        err1 =  np.clip(spline3d_paras_err1[where_good], a_min=lower, a_max=None)
+        # One scaling factor per wavelength node: the ratio of the two PSFs changes with wavelength (the faint star is
+        # the flux reference)
+        n_wv_params = spline3d_paras0.shape[2]
+        scaling = np.full(n_wv_params, np.nan)
+        for k in range(n_wv_params):
+            good_k = np.zeros_like(good)
+            good_k[:, :, k] = good[:, :, k]
+            if not np.any(good_k):
+                raise ValueError(f"merge_breadspsfs: no parameter to fit the scaling at wavelength node {k}.")
+            # Floor on the errors to avoid a few parameters with tiny errors dominating the fit
+            err0 = np.clip(spline3d_paras_err0[good_k], np.percentile(spline3d_paras_err0[good_k], 0.01), None)
+            err1 = np.clip(spline3d_paras_err1[good_k], np.percentile(spline3d_paras_err1[good_k], 0.01), None)
+            num = np.nansum(spline3d_paras0[good_k] * spline3d_paras1[good_k] / (err0 ** 2 + err1 ** 2))
+            denum = np.nansum(spline3d_paras1[good_k] ** 2 / (err0 ** 2 + err1 ** 2))
+            scaling[k] = num / denum
+        print("merge_breadspsfs: scaling factors per wavelength node:", scaling)
 
-        num = np.nansum(spline3d_paras0[where_good] * spline3d_paras1[where_good] / (err0 ** 2 + err1 ** 2))
-        denum = np.nansum(spline3d_paras1[where_good] ** 2 / (err0 ** 2 + err1 ** 2))
-        scaling = num / denum
-
-        spline3d_paras1_scaled = scaling * spline3d_paras1
-        spline3d_paras1_scaled_err = scaling * spline3d_paras_err1
+        scaling_5d = scaling[None, None, :, None, None]
+        spline3d_paras1_scaled = scaling_5d * spline3d_paras1
+        spline3d_paras1_scaled_err = scaling_5d * spline3d_paras_err1
 
         where_mask = np.where((np.abs(xx) <= mask_charge_transfer_radius) | (rr <= (2 * mask_charge_transfer_radius)) |
                               ~np.isfinite(spline3d_paras1_scaled) | ~np.isfinite(spline3d_paras1_scaled_err))
@@ -201,7 +271,7 @@ def merge_breadspsfs(breadsPSF_basename_init, J1757132_breadsPSF_basename,breads
         # same masks). For the cardinal basis, SPLINE_PARAS_MERR = SPLINE_PARAS_ERR and this is the error above.
         if spline3d_merr_paras0 is not None and spline3d_merr_paras1 is not None:
             merr0 = np.where(np.isfinite(spline3d_paras0), spline3d_merr_paras0, np.nan)
-            merr1 = np.where(np.isfinite(spline3d_paras1_scaled), np.abs(scaling) * spline3d_merr_paras1, np.nan)
+            merr1 = np.where(np.isfinite(spline3d_paras1_scaled), np.abs(scaling_5d) * spline3d_merr_paras1, np.nan)
             spline3d_merr_paras_combined = 1 / np.sqrt(np.nansum(1 / np.concatenate([merr0[None], merr1[None]]) ** 2, axis=0))
         else:
             spline3d_merr_paras_combined = None
@@ -251,6 +321,10 @@ def merge_breadspsfs(breadsPSF_basename_init, J1757132_breadsPSF_basename,breads
         # plt.show()
 
         plt.savefig(os.path.join(utils_dir, breadsPSF_combined_init_basename.replace(".fits", "_combination_im_preview.png")),dpi=200)
+
+        # Scaling factors of the bright star, one per wavelength node
+        for k, scaling_k in enumerate(scaling):
+            breadspsf_header[f"MRGSCL{k}"] = (float(scaling_k), f"merge: bright star scaling, wv node {k}")
 
         # save combined:
         hdulist = fits.HDUList()
