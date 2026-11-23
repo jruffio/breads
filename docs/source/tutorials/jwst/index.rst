@@ -8,6 +8,7 @@ The tutorials below are common to NIRSpec and MIRI.
 
    jwst_obtaining_uncalibrated_data_tutorial.ipynb
    utils
+   other_outputs
 
 Instrument-specific tutorials:
 
