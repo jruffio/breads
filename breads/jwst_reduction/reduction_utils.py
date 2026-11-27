@@ -1127,16 +1127,32 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
                                              use_stpsf = True,
                                              use_breadspsf = None,
                                              poly_deg_coords = 2,
-                                           wv_min = None, wv_max = None,):
+                                           wv_min = None, wv_max = None,
+                                             coords_filename=None, coords_filename_filter=None,
+                                             centroid_per_frame=True):
     """
+    Fit the centroid and flux of the star with a PSF model (STPSF or BreadsPSF) on all the cal files of a sequence
+    together (e.g. the dithers), as a polynomial in wavelength. Saves the fit and the polynomial coefficients of the
+    centroid (_poly_centroid_ text file) and of the flux calibration (_poly_fluxcal_ text file).
 
+    The coordinates can first be recentered with existing centroid calibrations, with the same options as
+    compute_3dsplines (by default, no recentering):
 
-    Parameters
-    ----------
+    coords_filename : str or None
+        Centroid calibration (a _poly_centroid_ text file) applied to the combined sequence.
+    coords_filename_filter : str or None
+        End of the centroid calibration file names, which replaces ".fits" in the cal file names (e.g.
+        "_fitspsf_breadspsf_poly_centroid_IWA0.00_OWA0.50.txt", from recenter_coordinates_per_frame_nirspec).
+        With centroid_per_frame=True, each cal file gets its own calibration (<cal file><filter> in utils_dir);
+        with centroid_per_frame=False, the combined sequence gets the calibration named after the sequence
+        (e.g. jw01128009001_03108_nrs1<filter>). Ignored if coords_filename is given.
+    centroid_per_frame : bool
+        See coords_filename_filter.
+    With a recentering, the fitted centroid is the residual offset from the recentered coordinates.
 
     Returns
     -------
-
+    poly_centroid_filename, poly_fluxcal_filename
     """
     poly_centroid_filename = fitpsf_filename.replace(".fits", "_poly_centroid_IWA{0:.2f}_OWA{1:.2f}.txt".format(IWA,OWA))
     poly_fluxcal_filename = fitpsf_filename.replace(".fits", "_poly_fluxcal_IWA{0:.2f}_OWA{1:.2f}.txt".format(IWA,OWA))
@@ -1167,6 +1183,9 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
 
         splitbasename = os.path.basename(cal_files[0]).split("_")
         pickle_filename = os.path.join(utils_dir, splitbasename[0] + "_" + splitbasename[1] + "_" + splitbasename[3] + "_regwvs" + ".pkl")
+        recenter_per_frame = coords_filename is None and coords_filename_filter is not None and centroid_per_frame
+        if recenter_per_frame:
+            pickle_filename = pickle_filename.replace(".pkl", "_recentered_per_frame.pkl")
 
         if load_pickle and len(glob(pickle_filename)) >= 1:
             regwvs_combdataobj = JWSTNirspec_multiple_cals.load(pickle_filename)
@@ -1181,6 +1200,11 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
             for filename in cal_files:
                 dataobj = JWSTNirspec_cal(filename, utils_dir=utils_dir)
                 dataobj.run_preproc_list(preproc_task_list=preproc_task_list)
+
+                # Recentering of each cal file with its own centroid calibration (optional)
+                if recenter_per_frame:
+                    _coords_filename = glob(os.path.join(utils_dir, os.path.basename(filename).replace(".fits", coords_filename_filter)))[0]
+                    dataobj.apply_coords_offset(coords_filename=_coords_filename)
 
                 # Applying some rough coordinate correction before applying the masks
                 if mask_charge_transfer_radius is not None or ra_dec_point_sources is not None:
@@ -1206,6 +1230,13 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
             regwvs_combdataobj.plot_2D_point_cloud_html(save_plot=True, overlay_pointcloud=False)
             if save_pickle:
                 regwvs_combdataobj.save()
+
+        # Recentering of the combined sequence with one centroid calibration (optional)
+        if coords_filename is not None:
+            regwvs_combdataobj.apply_coords_offset(coords_filename=coords_filename)
+        elif coords_filename_filter is not None and not centroid_per_frame:
+            _coords_filename = glob(os.path.join(utils_dir, os.path.basename(regwvs_combdataobj.filename).replace(".fits", coords_filename_filter)))[0]
+            regwvs_combdataobj.apply_coords_offset(coords_filename=_coords_filename)
 
         # Derive the first guess centrois from a narrow wavelength region
         if init_centroid is None:
@@ -1243,8 +1274,26 @@ def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnor
                                              use_breadspsf = None,
                                              poly_deg_coords = 2,
                                            plot_combined = True,
-                                           wv_min = None, wv_max = None,):
+                                           wv_min = None, wv_max = None,
+                                           coords_filename=None, coords_filename_filter=None,
+                                           centroid_per_frame=True):
     """
+    Fit the centroid and flux of the star with a PSF model (STPSF or BreadsPSF) on each cal file on its own, as a
+    polynomial in wavelength (one _poly_centroid_ and one _poly_fluxcal_ text file per cal file).
+
+    The coordinates of each cal file can first be recentered with existing centroid calibrations, with the same
+    options as compute_3dsplines (by default, no recentering):
+        coords_filename : str or None
+            Centroid calibration (a _poly_centroid_ text file) applied to every cal file.
+        coords_filename_filter : str or None
+            End of the centroid calibration file names, which replaces ".fits" in the file names. With
+            centroid_per_frame=True, each cal file gets its own calibration (<cal file><filter> in utils_dir); with
+            centroid_per_frame=False, every cal file gets the calibration of the sequence (e.g.
+            jw01128009001_03108_nrs1<filter>, from recenter_coordinates_of_sequence_nirspec). Ignored if
+            coords_filename is given.
+        centroid_per_frame : bool
+            See coords_filename_filter.
+    With a recentering, the fitted centroid is the residual offset from the recentered coordinates.
 
         cal_files:
         utils_dir:
@@ -1334,6 +1383,18 @@ def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnor
         if overwrite or len(glob(poly_centroid_filename)) == 0:
             dataobj = JWSTNirspec_cal(filename, utils_dir=utils_dir)
             dataobj.run_preproc_list(save_utils=True, load_utils=True, preproc_task_list=preproc_task_list)
+
+            # Recentering with an existing centroid calibration (optional)
+            if coords_filename is not None:
+                dataobj.apply_coords_offset(coords_filename=coords_filename)
+            elif coords_filename_filter is not None:
+                if centroid_per_frame:
+                    _basename = os.path.basename(filename)
+                else:
+                    _split = os.path.basename(filename).split("_")
+                    _basename = _split[0] + "_" + _split[1] + "_" + _split[3] + ".fits"
+                _coords_filename = glob(os.path.join(utils_dir, _basename.replace(".fits", coords_filename_filter)))[0]
+                dataobj.apply_coords_offset(coords_filename=_coords_filename)
 
             if init_centroid is None:
                 # Derive the first guess centrois from a narrow wavelength region
