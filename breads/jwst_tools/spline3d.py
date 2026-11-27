@@ -146,19 +146,41 @@ class Spline3D:
         """
         Split the field into the stamps that are fitted independently, and return them as a list.
 
+        Stamp k starts at node k * N_stamp_nodes, where N_stamp_nodes = stamp_size / node spacing (e.g. 10 nodes for
+        0.2 arcsec stamps and 0.02 arcsec nodes), and ends just before the next stamp; the last stamp gets the nodes
+        that are left (e.g. a single node for a grid of 201 nodes). The boundaries are computed with node numbers, not
+        with positions: the original code compared positions (np.searchsorted of np.arange(x0, x1, stamp_size) in the
+        nodes), so the floating-point rounding of the node positions could start a stamp one node late (e.g. at nodes 0,
+        11, 21, ... for nodes from -4.6 arcsec). Both give the same stamps for the default grids (+-2 arcsec, 0.02 or
+        0.01 arcsec nodes with 0.2 arcsec stamps, 0.05 arcsec nodes with 0.5 arcsec stamps). The nodes must be evenly
+        spaced, and stamp_size must be a whole number of node spacings.
+
         Each stamp is a tuple of node indices (k0, k1, k2, k3, l0, l1, l2, l3, m0, m1): x nodes k1..k2 are the stamp
         itself, k0..k3 the stamp extended by N_overlap_nodes on each side (same for y with l), and (m0, m1) the parity
         copy where its parameters are stored.
         """
-        x_nodes, y_nodes = self.x_nodes, self.y_nodes
+        x_nodes, y_nodes = np.asarray(self.x_nodes), np.asarray(self.y_nodes)
         N_x_nodes, N_y_nodes = len(x_nodes), len(y_nodes)
         ss_x, ss_y = self.stamp_size
         N_ov = self.N_overlap_nodes
 
-        x_chunk_starts_ids = np.searchsorted(x_nodes, np.arange(x_nodes[0], x_nodes[-1], ss_x))
-        x_chunk_ends_ids = np.append(x_chunk_starts_ids[1:] - 1, len(x_nodes) - 1)
-        y_chunk_starts_ids = np.searchsorted(y_nodes, np.arange(y_nodes[0], y_nodes[-1], ss_y))
-        y_chunk_ends_ids = np.append(y_chunk_starts_ids[1:] - 1, len(y_nodes) - 1)
+        # Number of nodes per stamp along each axis (stamp_size / node spacing, a whole number)
+        N_stamp_nodes = []
+        for nodes, ss, axis in [(x_nodes, ss_x, "x"), (y_nodes, ss_y, "y")]:
+            spacing = (nodes[-1] - nodes[0]) / (len(nodes) - 1)
+            if not np.allclose(np.diff(nodes), spacing, rtol=1e-6, atol=0):
+                raise ValueError(f"The {axis} nodes of the 3D spline must be evenly spaced.")
+            n_nodes = ss / spacing
+            if abs(n_nodes - round(n_nodes)) > 1e-6 or round(n_nodes) < 1:
+                raise ValueError(f"stamp_size along {axis} ({ss}) must be a whole number of node spacings ({spacing}).")
+            N_stamp_nodes.append(int(round(n_nodes)))
+        N_x_stamp_nodes, N_y_stamp_nodes = N_stamp_nodes
+
+        # Stamp k starts at node k * N_stamp_nodes and ends just before the next one; the last stamp gets the rest
+        x_chunk_starts_ids = np.arange(0, N_x_nodes, N_x_stamp_nodes)
+        x_chunk_ends_ids = np.append(x_chunk_starts_ids[1:] - 1, N_x_nodes - 1)
+        y_chunk_starts_ids = np.arange(0, N_y_nodes, N_y_stamp_nodes)
+        y_chunk_ends_ids = np.append(y_chunk_starts_ids[1:] - 1, N_y_nodes - 1)
 
         x_bigchunk_starts_ids = np.clip(x_chunk_starts_ids - N_ov, 0, N_x_nodes - 1)
         x_bigchunk_ends_ids = np.clip(x_chunk_ends_ids + N_ov, 0, N_x_nodes - 1)

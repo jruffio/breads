@@ -222,6 +222,26 @@ def test_prune_modes_decorrelation():
     assert np.all(Spline3D.prune_modes_decorrelation(M[:0]))
 
 
+def test_stamps_start_every_n_nodes():
+    """Check that the stamps start every stamp_size / node spacing nodes, also for a grid whose node positions carry
+    floating-point rounding errors (np.arange(-4.6, 4.6, 0.02): the original code started its stamps at nodes 0, 11,
+    21, ...), that the last stamp gets the nodes left, and that a stamp_size that is not a whole number of node
+    spacings is refused."""
+    x = np.arange(-4.6, 4.6, 0.02)  # 460 nodes
+    sp = Spline3D(WV_NODES, x, x, basis="catmull_rom")
+    x_stamps = sorted({(int(s[0]), int(s[1]), int(s[2]), int(s[3]), int(s[9])) for s in sp.stamps()})
+    assert [s[1] for s in x_stamps] == list(range(0, 460, 10))
+    assert x_stamps[0] == (0, 0, 9, 11, 0)
+    assert x_stamps[13] == (128, 130, 139, 141, 1)
+    assert x_stamps[-1] == (448, 450, 459, 459, 1)
+    # +-2 arcsec grid of 201 nodes: 20 stamps of 10 nodes and a last stamp of 1 node (as in the original code)
+    sp = Spline3D(WV_NODES, X_NODES, Y_NODES)
+    x_stamps = sorted({(int(s[1]), int(s[2])) for s in sp.stamps()})
+    assert len(x_stamps) == 21 and x_stamps[-1] == (200, 200)
+    with pytest.raises(ValueError):
+        Spline3D(WV_NODES, X_NODES, Y_NODES, stamp_size=(0.25, 0.2)).stamps()
+
+
 def test_fits_roundtrip_and_legacy(tmp_path):
     """Check that a Spline3D saved to FITS is read back identical, that older files and BreadsPSF-like files are read
     correctly, and that a 3D file is never read as a 1D spline."""
