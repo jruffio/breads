@@ -9,8 +9,11 @@ from breads.jwst_tools.breadspsf import merge_3dsplines, merge_breadspsfs, _writ
 from breads.jwst_tools.spline3d import Spline3D
 
 WV_NODES = np.array([4.0, 4.5, 5.0])
-OUTER_NODES = np.round(np.arange(-0.6, 0.6001, 0.05), 6)  # 25 nodes
-INNER_NODES = OUTER_NODES[6:19]  # -0.3 to 0.3: smaller grid, stamps starting at other nodes
+OUTER_NODES = np.round(np.arange(-0.6, 0.6001, 0.05), 6)  # 25 nodes, stamps of 4 nodes (0.2 / 0.05)
+# Inner grids (smaller than the outer one), by offset in the outer grid:
+# 4 nodes = 1 outer stamp: the stamps line up, parity copies flipped; 8 nodes = 2 stamps: line up, no flip;
+# 6 nodes: the stamps do not line up (only allowed with allow_flatten_stamps=True).
+INNER_SLICES = {"flip": slice(4, 21), "no_flip": slice(8, 17), "not_aligned": slice(6, 19)}
 TRUE_SCALING = np.array([2.0, 3.0, 4.0])  # inner = scaling * outer, per wavelength node
 
 
@@ -36,22 +39,25 @@ def write_synthetic_psf(filename, nodes, scaling):
     return spline3d
 
 
-@pytest.fixture
-def synthetic_psfs(tmp_path):
+def make_synthetic_psfs(tmp_path, inner_case="flip"):
     inner_filename = str(tmp_path / "inner.fits")
     outer_filename = str(tmp_path / "outer.fits")
-    spline3d_in = write_synthetic_psf(inner_filename, INNER_NODES, np.ones(3))
+    write_synthetic_psf(inner_filename, OUTER_NODES[INNER_SLICES[inner_case]], np.ones(3))
     spline3d_out = write_synthetic_psf(outer_filename, OUTER_NODES, TRUE_SCALING)
-    # The test is only meaningful if the inner PSF stamps differ from the outer ones (parity re-laying)
-    assert sorted(spline3d_in.stamps()) != sorted(spline3d_out.stamps())
     return inner_filename, outer_filename, spline3d_out, tmp_path
 
 
-def test_merge_3dsplines_scaling_and_parity(synthetic_psfs):
-    inner_filename, outer_filename, spline3d_out, tmp_path = synthetic_psfs
+@pytest.fixture
+def synthetic_psfs(tmp_path):
+    return make_synthetic_psfs(tmp_path, "flip")
+
+
+@pytest.mark.parametrize("inner_case", ["flip", "no_flip", "not_aligned"])
+def test_merge_3dsplines_scaling_and_parity(tmp_path, inner_case):
+    inner_filename, outer_filename, spline3d_out, tmp_path = make_synthetic_psfs(tmp_path, inner_case)
     merged_filename = str(tmp_path / "merged_spline3d.fits")
     merge_3dsplines(outer_filename, inner_filename, merged_filename, OWA_inner=0.25, IWA_outer=0.1,
-                    IWA_scaling=0.1, OWA_scaling=0.25)
+                    IWA_scaling=0.1, OWA_scaling=0.25, allow_flatten_stamps=(inner_case == "not_aligned"))
 
     with fits.open(merged_filename) as hdulist:
         header = hdulist["BREADS"].header
@@ -61,6 +67,8 @@ def test_merge_3dsplines_scaling_and_parity(synthetic_psfs):
     np.testing.assert_allclose(scaling, TRUE_SCALING, rtol=1e-8)
     assert header["MRGINNER"] == "inner.fits"
     assert header["MRGOWAI"] == 0.25 and header["MRGIWAO"] == 0.1
+    assert header["MRGFLAT"] == (inner_case == "not_aligned")
+    assert header["MRGEDGK"] == 11
 
     # Every outer stamp reads the true PSF over its extended node range, in its own parity copy, including the
     # region where only the inner PSF is used (square radius < IWA_outer)
@@ -91,6 +99,41 @@ def test_merge_3dsplines_several_outer_files(synthetic_psfs):
         header = hdulist["BREADS"].header
     assert header["MRGOUT0"] == "outer.fits" and header["MRGOUT1"] == "outer_2.fits"
     np.testing.assert_allclose([header[f"MRGSCL{k}"] for k in range(3)], TRUE_SCALING, rtol=1e-8)
+
+
+def test_merge_3dsplines_stamps_not_aligned(tmp_path):
+    """Stamps that do not line up raise a ValueError, unless allow_flatten_stamps=True (tested above)."""
+    inner_filename, outer_filename, spline3d_out, tmp_path = make_synthetic_psfs(tmp_path, "not_aligned")
+    with pytest.raises(ValueError, match="do not line up"):
+        merge_3dsplines(outer_filename, inner_filename, str(tmp_path / "merged_spline3d.fits"), OWA_inner=0.25,
+                        IWA_outer=0.1, IWA_scaling=0.1, OWA_scaling=0.25)
+
+
+def test_merge_3dsplines_edge_parameters(tmp_path):
+    """An outlier at the edge of one outer PSF file is not used where another file has a non-edge value there."""
+    inner_filename, outer_filename, spline3d_out, tmp_path = make_synthetic_psfs(tmp_path, "flip")
+    # Second outer file covering the whole field; first one cut (NaN) at x > 0.3, with an outlier next to its edge
+    outer_filename_2 = str(tmp_path / "outer_2.fits")
+    write_synthetic_psf(outer_filename_2, OUTER_NODES, TRUE_SCALING)
+    with fits.open(outer_filename, mode="update") as hdulist:
+        paras = hdulist["SPLINE_PARAS0"].data
+        paras[..., OUTER_NODES > 0.3] = np.nan
+        paras[..., np.argmin(np.abs(OUTER_NODES - 0.3))] *= 10  # outlier on the last valid column
+    for edge_kernel_size, expect_outlier in [(5, False), (None, True)]:
+        merged_filename = str(tmp_path / f"merged_{edge_kernel_size}.fits")
+        merge_3dsplines([outer_filename, outer_filename_2], inner_filename, merged_filename, OWA_inner=0.25,
+                        IWA_outer=0.1, IWA_scaling=0.1, OWA_scaling=0.25, edge_kernel_size=edge_kernel_size)
+        with fits.open(merged_filename.replace(".fits", "_outer_psf.fits")) as hdulist:
+            combined = hdulist["SPLINE_PARAS0"].data[..., np.argmin(np.abs(OUTER_NODES - 0.3))]
+        wv_pos = spline3d_out.param_positions[0]
+        expected = true_psf(wv_pos[:, None], OUTER_NODES[None, :], 0.3) / TRUE_SCALING[:, None]
+        # Rows away from the top and bottom of the grid (there the second file is at its own grid edge too, so both
+        # values are edge values and both are kept)
+        finite = np.isfinite(combined)
+        finite[..., :3] = False
+        finite[..., -3:] = False
+        is_outlier = not np.allclose(combined[finite], np.broadcast_to(expected, combined.shape)[finite], rtol=1e-6)
+        assert is_outlier == expect_outlier
 
 
 def test_merge_3dsplines_region_checks(synthetic_psfs):

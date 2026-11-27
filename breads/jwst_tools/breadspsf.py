@@ -4,7 +4,7 @@ from glob import glob
 import matplotlib.pyplot as plt
 
 from scipy.interpolate import interp1d
-from scipy.ndimage import median_filter
+from scipy.ndimage import median_filter, convolve
 from scipy.stats import median_abs_deviation
 
 import astropy.io.fits as pyfits
@@ -167,9 +167,61 @@ def _write_spline_file(filename, paras, paras_err, merr, spline3d, header, extra
     hdulist.close()
 
 
+def _edge_nodes(paras, spline3d, kernel_size):
+    """
+    Find the edge parameters of a set of 3D spline parameters: the valid (finite) parameters within kernel_size // 2
+    nodes of a NaN parameter (e.g. the edge of the field of view of a mosaic tile, or of the grid of the inner PSF). The
+    parameters at the edge of the data of a fit are often outliers with underestimated errors.
+
+    The parity copies are first flattened: each node takes the value of the copy used by the evaluation there (the
+    stamp whose inner nodes contain it). Then, for each wavelength node, the map of the NaN nodes is convolved with a
+    kernel_size x kernel_size kernel of ones (outside the grid counts as NaN): a valid node that has a NaN node within
+    the kernel is an edge node.
+
+    Returns a boolean array with the shape of paras (2, 2, n_wv, n_y, n_x): the same edge mask for the 4 parity copies.
+    """
+    values = np.full(paras.shape[2:], np.nan)
+    for (k0, k1, k2, k3, l0, l1, l2, l3, m0, m1) in spline3d.stamps():
+        values[:, l1:l2 + 1, k1:k2 + 1] = paras[m0, m1, :, l1:l2 + 1, k1:k2 + 1]
+    valid = np.isfinite(values)
+    kernel = np.ones((kernel_size, kernel_size))
+    edge = np.zeros(valid.shape, dtype=bool)
+    for k in range(valid.shape[0]):
+        near_nan = convolve((~valid[k]).astype(float), kernel, mode="constant", cval=1.0) > 0.5
+        edge[k] = valid[k] & near_nan
+    return np.broadcast_to(edge[None, None], paras.shape)
+
+
+def _use_edges_only_if_needed(paras_list, err_list, merr_list, edge_list, label):
+    """
+    Before an inverse-variance mean of several sets of spline parameters, remove the edge values of an input (see
+    _edge_nodes) wherever another input has a valid value that is not an edge value. Where all the valid values are edge
+    values, they are all kept. Used twice in merge_3dsplines: to combine the outer PSF files, and to merge the scaled
+    outer PSF with the inner PSF.
+
+    The comparison is done parameter by parameter (each parity copy, wavelength node and node). The arrays of
+    paras_list, err_list and merr_list are modified in place. Returns a boolean array: True where no input has a valid
+    non-edge value (so the mean there only uses edge values, or nothing).
+    """
+    core = [np.isfinite(paras) & ~edge for paras, edge in zip(paras_list, edge_list)]
+    any_core = np.any(core, axis=0)
+    n_removed = []
+    for i in range(len(paras_list)):
+        remove = np.isfinite(paras_list[i]) & edge_list[i] & any_core
+        paras_list[i][remove] = np.nan
+        err_list[i][remove] = np.nan
+        if merr_list[i] is not None:
+            merr_list[i][remove] = np.nan
+        n_removed.append(int(np.sum(remove)))
+    n_edge = [int(np.sum(np.isfinite(paras) & edge)) for paras, edge in zip(paras_list, edge_list)]
+    print(f"merge_3dsplines: {label}: edge parameters removed (another input has a non-edge value there): "
+          f"{n_removed}; edge parameters kept (no other input): {n_edge}", flush=True)
+    return ~any_core
+
+
 def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, IWA_outer, IWA_scaling, OWA_scaling,
                     mask_charge_transfer_radius_outer=0, outer_psf_combined_filename=None, overwrite=False,
-                    gif_numthreads=1):
+                    gif_numthreads=1, edge_kernel_size=11, allow_flatten_stamps=False):
     """
     Merge the 3D spline parameters of an outer PSF (one or several files) with those of an inner PSF into a single 3D
     spline file, without evaluating it (merge_breadspsfs evaluates it into a BreadsPSF).
@@ -189,13 +241,20 @@ def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, I
        weighted mean (parameters, errors and model errors); a node only uses the files where it is finite. No scaling
        between them: they must be the same star in the same units. The combination is saved as
        outer_psf_combined_filename (number of files used at each node in the extension N_USED), with a gif.
+       The edge parameters of each file (within edge_kernel_size // 2 nodes of a NaN parameter, e.g. at the edge of
+       its field of view, see _edge_nodes) are only used where no other file has a non-edge value.
     1. The inner PSF is placed on the outer PSF grid. The first two axes of the parameter arrays are the parity copies
-       of the overlapping stamps the field was fitted in (see Spline3D). If the two splines do not have the same stamps
-       (e.g. the inner grid is smaller, so its stamps start at other nodes and have another parity), the inner PSF is
-       first reduced to one value per node (the value of the stamp whose inner region holds the node, i.e. the one used
-       when evaluating it), then copied into the parity copies of the outer PSF stamps. This needs the cardinal or
-       catmull_rom basis (parameters = model values at the nodes). Copying the parity copies as they are would make
-       each outer stamp read the parameters of other inner stamps, and the evaluated model would show the stamps.
+       of the overlapping stamps the field was fitted in (see Spline3D.stamps). The stamps of the two splines must line
+       up: same number of nodes per stamp and of overlap nodes, and the inner grid must start at the first node of an
+       outer stamp. Then inner stamp k is outer stamp k + offset (offset = number of outer stamps before the inner
+       grid), and the parity copies are flipped along an axis if the offset along that axis is odd. Nodes outside the
+       inner grid are NaN (this pads the inner stamps cut at the edges of its grid). If the stamps do not line up
+       (e.g. stamps made with the original Spline3D.stamps, which could start a stamp one node late), a ValueError is
+       raised, unless allow_flatten_stamps is True: the inner PSF stamps are then flattened (one value per node, the
+       value of the stamp used by the evaluation at that node) and those values are spread into the outer PSF stamps
+       (cardinal or catmull_rom basis only, where the parameters are the model values at the nodes). Copying the parity
+       copies of stamps that do not line up would make each outer stamp read the parameters of other inner stamps, and
+       the evaluated model would show the stamps.
     2. Scaling of the outer PSF to the inner PSF, one factor per wavelength node: weighted least-squares fit (weights
        1 / (err_inner^2 + scaling^2 * err_outer^2), the variance of p_inner - scaling * p_outer, iterated 10 times
        starting from the median ratio p_inner / p_outer) on the nodes where both are finite, between the square radii
@@ -209,7 +268,10 @@ def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, I
     5. The inner PSF and the scaled outer PSF are combined node by node with an inverse-variance weighted mean
        (parameters, errors and model errors): only the inner PSF inside IWA_outer, both between IWA_outer and
        OWA_inner, only the outer PSF beyond OWA_inner. Nodes covered by neither stay NaN (evaluate_3dspline treats them
-       as 0).
+       as 0). The edge parameters of the inner PSF and of the combined outer PSF are only used where the other one has
+       no non-edge value after the masks. The edges are found before the masks of steps 3 and 4, so that the masks do
+       not make edges; a combined outer parameter is an edge parameter if it only comes from edge parameters of the
+       outer PSF files.
 
     Parameters
     ----------
@@ -238,6 +300,13 @@ def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, I
         Recompute the merged 3D spline even if it exists (otherwise the file name is returned right away).
     gif_numthreads : int
         Number of processes for the gifs.
+    edge_kernel_size : int or None
+        Size (nodes, odd) of the kernel that finds the edge parameters of each input: the valid parameters within
+        edge_kernel_size // 2 nodes of a NaN parameter (see _edge_nodes). They are only used where no other input has a
+        non-edge value (steps 0 and 5). Default 11 (5 nodes). None or 1: the edges are not treated differently.
+    allow_flatten_stamps : bool
+        If the stamps of the inner and outer PSFs do not line up, flatten the inner PSF stamps and spread them into the
+        outer PSF stamps instead of raising a ValueError (step 1). Default False.
 
     Returns
     -------
@@ -289,11 +358,18 @@ def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, I
         header.remove(card, ignore_missing=True, remove_all=True)
 
     ## 0. Outer PSF files combined with an inverse-variance weighted mean
+    use_edges = edge_kernel_size is not None and edge_kernel_size > 1
     if len(outers) == 1:
         paras_out = outers[0]["paras"]
         err_out = outers[0]["paras_err"]
         merr_out = outers[0]["merr"]
+        if use_edges:
+            edge_out = _edge_nodes(paras_out, spline3d, edge_kernel_size)
     else:
+        if use_edges:
+            edges = [_edge_nodes(psf["paras"], spline3d, edge_kernel_size) for psf in outers]
+            only_edges = _use_edges_only_if_needed([psf["paras"] for psf in outers], [psf["paras_err"] for psf in outers],
+                                                   [psf["merr"] for psf in outers], edges, "outer PSF files")
         paras_out, err_out, merr_out, n_used = _inverse_variance_mean(
             [psf["paras"] for psf in outers], [psf["paras_err"] for psf in outers], [psf["merr"] for psf in outers])
         counts = {k: int(np.sum(n_used[0, 0, 0] == k)) for k in range(len(outers) + 1)}
@@ -317,30 +393,75 @@ def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, I
             or not np.allclose(x_out[ix0:ix0 + x_in.size], x_in, rtol=0, atol=1e-6)
             or not np.allclose(y_out[iy0:iy0 + y_in.size], y_in, rtol=0, atol=1e-6)):
         raise ValueError("The inner PSF nodes are not consecutive nodes of the outer PSF grid.")
-    same_stamps = (x_in.size == x_out.size and y_in.size == y_out.size
-                   and sorted(spline3d_in.stamps()) == sorted(spline3d.stamps()))
-    if same_stamps:
-        paras_in, err_in, merr_in = inner["paras"], inner["paras_err"], inner["merr"]
-    else:
-        if spline3d.basis not in ("cardinal", "catmull_rom"):
-            raise ValueError("Re-laying the inner PSF on the outer PSF stamps needs the cardinal or catmull_rom basis.")
-        print(f"merge_3dsplines: inner PSF re-laid on the outer PSF stamps (x nodes {ix0}-{ix0 + x_in.size - 1}, "
-              f"y nodes {iy0}-{iy0 + y_in.size - 1} of {x_out.size}x{y_out.size})", flush=True)
-        relaid = []
+    # Do the stamps line up? Number of nodes per stamp (stamp k starts at node k * N_stamp_nodes, see Spline3D.stamps),
+    # same number of overlap nodes, and the inner grid starts at the first node of an outer stamp.
+    stamps_in = spline3d_in.stamps()
+    stamps_out = spline3d.stamps()
+    x_starts_in = sorted({s[1] for s in stamps_in})
+    y_starts_in = sorted({s[5] for s in stamps_in})
+    x_starts_out = sorted({s[1] for s in stamps_out})
+    y_starts_out = sorted({s[5] for s in stamps_out})
+    n_x_in = x_starts_in[1] - x_starts_in[0] if len(x_starts_in) > 1 else x_in.size
+    n_y_in = y_starts_in[1] - y_starts_in[0] if len(y_starts_in) > 1 else y_in.size
+    n_x_out = x_starts_out[1] - x_starts_out[0] if len(x_starts_out) > 1 else x_out.size
+    n_y_out = y_starts_out[1] - y_starts_out[0] if len(y_starts_out) > 1 else y_out.size
+    stamps_line_up = (n_x_in == n_x_out and n_y_in == n_y_out
+                      and spline3d_in.N_overlap_nodes == spline3d.N_overlap_nodes
+                      and ix0 in x_starts_out and iy0 in y_starts_out
+                      and all(start + ix0 in x_starts_out for start in x_starts_in)
+                      and all(start + iy0 in y_starts_out for start in y_starts_in))
+    if stamps_line_up:
+        # Inner stamp k is outer stamp k + offset: flip the parity copies along an axis if its offset is odd (axis 0 of
+        # the parameter array is the parity along y, axis 1 the parity along x). NaN outside the inner grid.
+        flip_y = y_starts_out.index(iy0) % 2 == 1
+        flip_x = x_starts_out.index(ix0) % 2 == 1
+        print(f"merge_3dsplines: inner PSF stamps line up with the outer PSF stamps (x nodes {ix0}-{ix0 + x_in.size - 1}, "
+              f"y nodes {iy0}-{iy0 + y_in.size - 1} of {x_out.size}x{y_out.size}); parity copies flipped along x: "
+              f"{flip_x}, along y: {flip_y}", flush=True)
+        placed = []
         for arr in [inner["paras"], inner["paras_err"], inner["merr"]]:
             if arr is None:
-                relaid.append(None)
+                placed.append(None)
+                continue
+            if flip_y:
+                arr = arr[::-1]
+            if flip_x:
+                arr = arr[:, ::-1]
+            arr_placed = np.full(paras_out.shape, np.nan)
+            arr_placed[:, :, :, iy0:iy0 + y_in.size, ix0:ix0 + x_in.size] = arr
+            placed.append(arr_placed)
+        paras_in, err_in, merr_in = placed
+        header["MRGFLAT"] = (False, "merge: inner PSF stamps flattened")
+    else:
+        if not allow_flatten_stamps:
+            raise ValueError(
+                f"merge_3dsplines: the stamps of the inner PSF ({inner['filename']}: {n_x_in}x{n_y_in} nodes per stamp, "
+                f"grid starting at outer node ({ix0}, {iy0})) do not line up with those of the outer PSF "
+                f"({outers[0]['filename']}: {n_x_out}x{n_y_out} nodes per stamp, stamps starting at x nodes "
+                f"{x_starts_out[:4]}...). This happens e.g. with stamps from the original Spline3D.stamps. Set "
+                f"allow_flatten_stamps=True to flatten the inner PSF stamps (one value per node) and spread them into the "
+                f"outer PSF stamps.")
+        if spline3d.basis not in ("cardinal", "catmull_rom"):
+            raise ValueError("Flattening the inner PSF stamps needs the cardinal or catmull_rom basis.")
+        print(f"merge_3dsplines: inner PSF stamps do not line up with the outer PSF stamps: flattened and spread into "
+              f"the outer PSF stamps (x nodes {ix0}-{ix0 + x_in.size - 1}, y nodes {iy0}-{iy0 + y_in.size - 1} of "
+              f"{x_out.size}x{y_out.size})", flush=True)
+        flattened = []
+        for arr in [inner["paras"], inner["paras_err"], inner["merr"]]:
+            if arr is None:
+                flattened.append(None)
                 continue
             # One value per node, from the inner PSF stamp whose inner region holds the node
             node_values = np.full(paras_out.shape[2:], np.nan)
-            for (k0, k1, k2, k3, l0, l1, l2, l3, m0, m1) in spline3d_in.stamps():
+            for (k0, k1, k2, k3, l0, l1, l2, l3, m0, m1) in stamps_in:
                 node_values[:, iy0 + l1:iy0 + l2 + 1, ix0 + k1:ix0 + k2 + 1] = arr[m0, m1, :, l1:l2 + 1, k1:k2 + 1]
             # Copied over the extended node range of each outer PSF stamp, in its parity copy
-            arr_relaid = np.full(paras_out.shape, np.nan)
-            for (k0, k1, k2, k3, l0, l1, l2, l3, m0, m1) in spline3d.stamps():
-                arr_relaid[m0, m1, :, l0:l3 + 1, k0:k3 + 1] = node_values[:, l0:l3 + 1, k0:k3 + 1]
-            relaid.append(arr_relaid)
-        paras_in, err_in, merr_in = relaid
+            arr_flattened = np.full(paras_out.shape, np.nan)
+            for (k0, k1, k2, k3, l0, l1, l2, l3, m0, m1) in stamps_out:
+                arr_flattened[m0, m1, :, l0:l3 + 1, k0:k3 + 1] = node_values[:, l0:l3 + 1, k0:k3 + 1]
+            flattened.append(arr_flattened)
+        paras_in, err_in, merr_in = flattened
+        header["MRGFLAT"] = (True, "merge: inner PSF stamps flattened")
     header["MRGINNER"] = os.path.basename(inner["filename"])  # merge: inner PSF (flux reference)
 
     # Scaled position of each parameter (the nodes for the cardinal basis), as arrays of the parameter shape
@@ -382,6 +503,12 @@ def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, I
     err_out_scaled = np.abs(scaling_5d) * err_out
     merr_out_scaled = None if merr_out is None else np.abs(scaling_5d) * merr_out
 
+    # Edge parameters, found before the masks of steps 3 and 4 (so that the masks do not make edges)
+    if use_edges:
+        if len(outers) > 1:
+            edge_out = np.isfinite(paras_out) & only_edges  # combined outer parameters made of edge parameters only
+        edge_in = _edge_nodes(paras_in, spline3d, edge_kernel_size)
+
     ## 3. Outer PSF dropped inside IWA_outer and in the charge transfer region
     drop_outer = (square_radius < IWA_outer) | charge_transfer_region
     paras_out_scaled[drop_outer] = np.nan
@@ -393,6 +520,10 @@ def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, I
     err_in = np.where(drop_inner, np.nan, err_in)
 
     ## 5. Inverse-variance weighted mean of the inner PSF and the scaled outer PSF
+    if use_edges:
+        merr_in = None if merr_in is None else merr_in.copy()
+        _use_edges_only_if_needed([paras_in, paras_out_scaled], [err_in, err_out_scaled], [merr_in, merr_out_scaled],
+                                  [edge_in, edge_out], "inner PSF and scaled outer PSF")
     paras_merged, err_merged, merr_merged, n_used = _inverse_variance_mean(
         [paras_in, paras_out_scaled], [err_in, err_out_scaled], [merr_in, merr_out_scaled])
 
@@ -440,6 +571,7 @@ def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, I
     header["MRGIWAS"] = (float(IWA_scaling), "merge: IWA_scaling (arcsec)")
     header["MRGOWAS"] = (float(OWA_scaling), "merge: OWA_scaling (arcsec)")
     header["MRGCTR"] = (float(mctr), "merge: mask_charge_transfer_radius_outer")
+    header["MRGEDGK"] = (int(edge_kernel_size) if use_edges else 0, "merge: edge kernel size (nodes), 0 = none")
     _write_spline_file(merged_spline3d_filename, paras_merged, err_merged, merr_merged, spline3d, header)
     save_3dspline_model_gif(merged_spline3d_filename, max_cores=gif_numthreads)
     print("merge_3dsplines: merged 3D spline", merged_spline3d_filename, flush=True)
@@ -448,7 +580,8 @@ def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, I
 
 def merge_breadspsfs(outer_psf, inner_psf, merged_breadspsf_filename, merged_spline3d_filename, x_vec, y_vec,
                      wv_sampling, OWA_inner, IWA_outer, IWA_scaling, OWA_scaling, mask_charge_transfer_radius_outer=0,
-                     outer_psf_combined_filename=None, numthreads=1, overwrite=False):
+                     outer_psf_combined_filename=None, numthreads=1, overwrite=False, edge_kernel_size=11,
+                     allow_flatten_stamps=False):
     """
     Merge an outer PSF (one or several files) with an inner PSF, the flux reference (merge_3dsplines, see there for the
     steps and the parameters), then evaluate the merged 3D spline on the (x_vec, y_vec, wv_sampling) grid and save it
@@ -477,7 +610,8 @@ def merge_breadspsfs(outer_psf, inner_psf, merged_breadspsf_filename, merged_spl
         Grid on which the merged spline is evaluated (arcsec).
     wv_sampling : np.ndarray
         Wavelengths at which the merged spline is evaluated (micron).
-    OWA_inner, IWA_outer, IWA_scaling, OWA_scaling, mask_charge_transfer_radius_outer, outer_psf_combined_filename :
+    OWA_inner, IWA_outer, IWA_scaling, OWA_scaling, mask_charge_transfer_radius_outer, outer_psf_combined_filename,
+    edge_kernel_size, allow_flatten_stamps :
         See merge_3dsplines.
     numthreads : int
         Number of processes used to evaluate the merged spline and make the gifs.
@@ -493,7 +627,8 @@ def merge_breadspsfs(outer_psf, inner_psf, merged_breadspsf_filename, merged_spl
     merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, IWA_outer, IWA_scaling, OWA_scaling,
                     mask_charge_transfer_radius_outer=mask_charge_transfer_radius_outer,
                     outer_psf_combined_filename=outer_psf_combined_filename, overwrite=overwrite,
-                    gif_numthreads=numthreads)
+                    gif_numthreads=numthreads, edge_kernel_size=edge_kernel_size,
+                    allow_flatten_stamps=allow_flatten_stamps)
 
     with fits.open(merged_spline3d_filename) as hdulist:
         spline3d = Spline3D.from_hdulist(hdulist)

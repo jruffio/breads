@@ -114,6 +114,16 @@ higher. The outer PSF can be several files of the same star, first combined node
 weighted mean. The inputs are full paths to BreadsPSF files or 3D spline files of the utility folder; the inner PSF
 can have a smaller node grid than the outer PSF, and the merged PSF is on the outer PSF grid.
 
+The stamps of the two splines must line up (same number of nodes per stamp and of overlap nodes, inner grid starting
+at the first node of an outer stamp); the parity copies of the inner PSF are flipped if it starts an odd number of
+stamps into the outer grid. Otherwise the merge stops with an error, unless ``allow_flatten_stamps=True``: the inner
+PSF stamps are then flattened (one value per node) and spread into the outer PSF stamps.
+
+Edge parameters: the valid parameters within ``edge_kernel_size // 2`` nodes (default 11, i.e. 5 nodes) of a NaN
+parameter of an input (e.g. the edge of the field of view of a tile) are often outliers with underestimated errors.
+They are only used where no other input has a non-edge value, both when combining the outer PSF files and when merging
+the outer PSF with the inner PSF.
+
 The regions are square half-widths in coordinates scaled to ``WV_REF`` (square radius = max(\|u_x\|, \|u_y\|)):
 
 - the outer PSF is scaled to the inner PSF, one factor per wavelength node, by a weighted least-squares fit between
@@ -136,8 +146,9 @@ Files written:
 
 Header cards of the merge (BREADS header of the merged 3D spline, primary header of the merged BreadsPSF):
 ``MRGSCLk`` (scaling of the outer PSF at wavelength node k), ``MRGOWAI``, ``MRGIWAO``, ``MRGIWAS``, ``MRGOWAS``,
-``MRGCTR`` (the region parameters), ``MRGINNER`` (inner PSF file) and ``MRGOUTk`` (outer PSF files, when there are
-several).
+``MRGCTR`` (the region parameters), ``MRGEDGK`` (``edge_kernel_size``, 0 if the edges are not treated
+differently), ``MRGFLAT`` (True if the inner PSF stamps were flattened), ``MRGINNER`` (inner PSF file) and ``MRGOUTk``
+(outer PSF files, when there are several).
 
 Spectral cubes
 --------------
