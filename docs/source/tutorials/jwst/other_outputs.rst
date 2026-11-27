@@ -106,19 +106,38 @@ saved next to it. The spline parameters are kept, so the PSF can be evaluated at
 
 Merged BreadsPSF
 ^^^^^^^^^^^^^^^^
-From ``merge_breadspsfs()``. Combines the 3D spline parameters of the BreadsPSF of a bright star (e.g. HD163466, good
-S/N in the wings but affected by saturation and charge transfer in the core) with those of a faint star (e.g.
-J1757132). The bright star is scaled to the faint one, its parameters within ``mask_charge_transfer_radius`` are
-dropped, the faint star's beyond ``dist_mask`` are dropped, and the two are averaged with inverse-variance weights.
-Two files are written:
+From ``merge_breadspsfs()`` (which calls ``merge_3dsplines()``). Combines the 3D spline parameters of an inner PSF
+with those of an outer PSF. The inner PSF (e.g. J1757132, or the merged HD163466 + J1757132 BreadsPSF) is the flux
+reference: its core is not saturated and it is calibrated in [MJy/sr]/[1MJy], and the merged PSF inherits that
+calibration. The outer PSF (e.g. HD163466, or the mosaic tiles of eps Eri) gives the wings, where its S/N is much
+higher. The outer PSF can be several files of the same star, first combined node by node with an inverse-variance
+weighted mean. The inputs are full paths to BreadsPSF files or 3D spline files of the utility folder; the inner PSF
+can have a smaller node grid than the outer PSF, and the merged PSF is on the outer PSF grid.
 
-- the merged BreadsPSF, with the same extensions as above;
-- the merged 3D spline (``spline3d_filename_combined``): ``SPLINE_PARAS0``, ``SPLINE_PARAS0_ERR``,
+The regions are square half-widths in coordinates scaled to ``WV_REF`` (square radius = max(\|u_x\|, \|u_y\|)):
+
+- the outer PSF is scaled to the inner PSF, one factor per wavelength node, by a weighted least-squares fit between
+  ``IWA_scaling`` (included) and ``OWA_scaling`` (excluded);
+- the outer PSF is dropped inside ``IWA_outer`` and in its charge transfer region (``mask_charge_transfer_radius_outer``,
+  none by default);
+- the inner PSF is dropped beyond ``OWA_inner``, except in the charge transfer strip;
+- the two are averaged with inverse-variance weights.
+
+Files written:
+
+- the merged BreadsPSF (``merged_breadspsf_filename``), with the same extensions as above, and a ``.gif`` of it;
+- the merged 3D spline (``merged_spline3d_filename``): ``SPLINE_PARAS0``, ``SPLINE_PARAS0_ERR``,
   ``SPLINE_PARAS0_MERR``, ``WV_NODES``, ``X_NODES``, ``Y_NODES`` and ``BREADS``, i.e. the format of a 3D spline
-  file in the utility folder without the images, so it can be evaluated like one.
+  file in the utility folder without the images, so it can be evaluated like one. Next to it: a ``.gif`` of the
+  model, ``_merge_cut_preview.png`` and ``_merge_im_preview.png``;
+- when several outer PSF files are given, their combination (``outer_psf_combined_filename``, default: the merged 3D
+  spline name with the suffix ``_outer_psf``), in the same format plus an ``N_USED`` extension (number of files
+  used at each node), and its ``.gif``.
 
-Previews: a ``.gif`` of the merged PSF and, in the folder of the merged 3D spline, ``_combination_cut_preview.png``
-and ``_combination_im_preview.png``.
+Header cards of the merge (BREADS header of the merged 3D spline, primary header of the merged BreadsPSF):
+``MRGSCLk`` (scaling of the outer PSF at wavelength node k), ``MRGOWAI``, ``MRGIWAO``, ``MRGIWAS``, ``MRGOWAS``,
+``MRGCTR`` (the region parameters), ``MRGINNER`` (inner PSF file) and ``MRGOUTk`` (outer PSF files, when there are
+several).
 
 Spectral cubes
 --------------

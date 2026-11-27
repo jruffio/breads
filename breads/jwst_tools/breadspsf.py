@@ -13,7 +13,7 @@ from astropy import units as u
 from astropy.table import Table
 from astropy.io import fits
 
-from breads.jwst_tools.splines import evaluate_3dspline_grid
+from breads.jwst_tools.splines import evaluate_3dspline_grid, save_3dspline_model_gif
 from breads.jwst_tools.spline3d import Spline3D
 from breads.jwst_tools.plotting import save_cube_as_gif
 
@@ -113,257 +113,420 @@ def create_BreadsPSF(spline3d_filename, x_vec, y_vec, wv_sampling,basename=None,
     return breadspsf, breadspsf_err
 
 
-def merge_breadspsfs(breadsPSF_basename_init, J1757132_breadsPSF_basename,breadsPSF_combined_init_basename, spline3d_filename_combined,
-                     x_vec, y_vec, wv_sampling,
-                     mask_charge_transfer_radius=0,dist_mask=None,numthreads=1,overwrite = False):
+def _inverse_variance_mean(paras_list, err_list, merr_list):
     """
-    Merge the BreadsPSF of a bright star with the BreadsPSF of a faint star into a single BreadsPSF.
+    Inverse-variance weighted mean, node by node, of several sets of spline parameters. Used twice: to combine the
+    outer PSF files, and to merge the scaled outer PSF with the inner PSF.
 
-    The faint star (e.g., J1757132) sets the flux reference: its core is not saturated and its BreadsPSF is calibrated in
-    absolute flux with a CALSPEC spectrum. The bright star (e.g. HD163466) has a much higher S/N in the wings of the PSF,
-    but its core is affected by saturation and charge transfer. The merged PSF keeps the core of the faint star and
-    extends it with the wings of the bright star.
+    A parameter only counts where its value and error are finite and the error is > 0 (NaN parameters are nodes a PSF
+    does not cover, or that were masked). Returns the mean, its error 1/sqrt(sum 1/err^2), the combined model error
+    (same formula on the model errors, None if one of them is missing), and the number of PSFs used at each node.
+    Nodes used by no PSF are NaN.
+    """
+    paras = np.array(paras_list)
+    err = np.array(err_list)
+    valid = np.isfinite(paras) & np.isfinite(err) & (err > 0)
+    paras = np.where(valid, paras, np.nan)
+    err = np.where(valid, err, np.nan)
+    n_used = np.sum(valid, axis=0)
 
-    The merge is done on the 3D spline parameters (both BreadsPSFs must have the same spline basis and nodes), at the
-    node positions, in coordinates scaled to the reference wavelength (u = x * WV_REF / wavelength):
+    with np.errstate(invalid="ignore", divide="ignore"):
+        denum = np.nansum(1 / err ** 2, axis=0)
+        mean = np.nansum(paras / err ** 2, axis=0) / denum
+        mean_err = 1 / np.sqrt(denum)
+    mean[n_used == 0] = np.nan
+    mean_err[n_used == 0] = np.nan
 
-    1. The bright star parameters are scaled to the faint star ones by a weighted least-squares fit (weights
-       1 / (err_faint^2 + err_bright^2)) on the nodes where both are finite, within |u_x|, |u_y| < dist_mask and outside
-       the charge transfer region. One scaling factor is fitted per wavelength node, because the ratio of the two
-       PSFs changes with wavelength (e.g. the bright star BreadsPSF is not normalized by the stellar spectrum). The
-       factors are saved in the BREADS header (MRGSCL0, MRGSCL1, ...).
-    2. The bright star is dropped in the charge transfer region: |u_x| <= mask_charge_transfer_radius (a strip over
-       all u_y) or r <= 2 * mask_charge_transfer_radius.
-    3. The faint star is dropped outside the box |u_x| <= dist_mask, |u_y| <= dist_mask, except in the strip
-       |u_x| < mask_charge_transfer_radius, where it is the only star left.
-    4. The two are combined node by node with an inverse-variance weighted mean (parameters, errors and model errors).
-    5. The merged spline is evaluated on the (x_vec, y_vec, wv_sampling) grid.
+    if any(merr is None for merr in merr_list):
+        mean_merr = None
+    else:
+        merr = np.where(valid, np.array(merr_list), np.nan)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mean_merr = 1 / np.sqrt(np.nansum(1 / merr ** 2, axis=0))
+        mean_merr[n_used == 0] = np.nan
+    return mean, mean_err, mean_merr, n_used
 
-    Nothing is done if the merged BreadsPSF already exists and overwrite is False.
+
+def _write_spline_file(filename, paras, paras_err, merr, spline3d, header, extra_hdus=()):
+    """
+    Write spline parameters in the format of a 3D spline file of the utility folder, so that it can be evaluated with
+    evaluate_3dspline and turned into a gif. Used twice: the combined outer PSF and the merged PSF.
+    """
+    hdulist = fits.HDUList()
+    hdulist.append(fits.PrimaryHDU())
+    hdulist.append(fits.ImageHDU(data=paras, name='SPLINE_PARAS0'))
+    hdulist.append(fits.ImageHDU(data=paras_err, name='SPLINE_PARAS0_ERR'))
+    if merr is not None:
+        hdulist.append(fits.ImageHDU(data=merr, name='SPLINE_PARAS0_MERR'))
+    for hdu in spline3d.to_hdus():  # wv_nodes, x_nodes, y_nodes
+        hdulist.append(hdu)
+    hdulist.append(fits.ImageHDU(header=spline3d.update_header(header.copy()), name='BREADS'))
+    for hdu in extra_hdus:
+        hdulist.append(hdu)
+    hdulist.writeto(filename, overwrite=True)
+    hdulist.close()
+
+
+def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, IWA_outer, IWA_scaling, OWA_scaling,
+                    mask_charge_transfer_radius_outer=0, outer_psf_combined_filename=None, overwrite=False,
+                    gif_numthreads=1):
+    """
+    Merge the 3D spline parameters of an outer PSF (one or several files) with those of an inner PSF into a single 3D
+    spline file, without evaluating it (merge_breadspsfs evaluates it into a BreadsPSF).
+
+    The inner PSF (e.g. J1757132, or the merged HD163466 + J1757132 BreadsPSF) is the flux reference: its core is not
+    saturated and it is calibrated in absolute flux ([MJy/sr]/[1MJy]). The merged PSF has its flux calibration. The
+    outer PSF (e.g. HD163466, or the mosaic tiles of eps Eri) has a much higher S/N in the wings, but its core can be
+    affected by saturation and charge transfer, and it can be in other units (e.g. MJy/sr of eps Eri). The merged PSF
+    keeps the core of the inner PSF and extends it with the wings of the outer PSF, scaled to the inner PSF.
+
+    All the regions below are squares centered on the star: a "square radius" R means |u_x| <= R and |u_y| <= R. The
+    coordinates u are the node positions in arcsec, scaled to the reference wavelength (u = x * WV_REF / wavelength).
+    All the PSFs must have the same spline basis and wavelength nodes.
+
+    Steps:
+    0. If several outer PSF files are given (same x/y nodes), they are combined node by node with an inverse-variance
+       weighted mean (parameters, errors and model errors); a node only uses the files where it is finite. No scaling
+       between them: they must be the same star in the same units. The combination is saved as
+       outer_psf_combined_filename (number of files used at each node in the extension N_USED), with a gif.
+    1. The inner PSF is placed on the outer PSF grid. The first two axes of the parameter arrays are the parity copies
+       of the overlapping stamps the field was fitted in (see Spline3D). If the two splines do not have the same stamps
+       (e.g. the inner grid is smaller, so its stamps start at other nodes and have another parity), the inner PSF is
+       first reduced to one value per node (the value of the stamp whose inner region holds the node, i.e. the one used
+       when evaluating it), then copied into the parity copies of the outer PSF stamps. This needs the cardinal or
+       catmull_rom basis (parameters = model values at the nodes). Copying the parity copies as they are would make
+       each outer stamp read the parameters of other inner stamps, and the evaluated model would show the stamps.
+    2. Scaling of the outer PSF to the inner PSF, one factor per wavelength node: weighted least-squares fit (weights
+       1 / (err_inner^2 + scaling^2 * err_outer^2), the variance of p_inner - scaling * p_outer, iterated 10 times
+       starting from the median ratio p_inner / p_outer) on the nodes where both are finite, between the square radii
+       IWA_scaling (included) and OWA_scaling (excluded), and outside the charge transfer region. A floor at the
+       0.01 percentile is applied to both errors. Saved in the BREADS header (MRGSCL0, MRGSCL1, ...).
+    3. The outer PSF is dropped inside the square radius IWA_outer (excluded), and in the charge transfer region:
+       |u_x| <= mask_charge_transfer_radius_outer (a strip over all u_y) or r <= 2 * mask_charge_transfer_radius_outer
+       (circular). No charge transfer region if mask_charge_transfer_radius_outer is 0.
+    4. The inner PSF is dropped outside the square radius OWA_inner, except in the charge transfer strip
+       |u_x| < mask_charge_transfer_radius_outer, where it is the only PSF left.
+    5. The inner PSF and the scaled outer PSF are combined node by node with an inverse-variance weighted mean
+       (parameters, errors and model errors): only the inner PSF inside IWA_outer, both between IWA_outer and
+       OWA_inner, only the outer PSF beyond OWA_inner. Nodes covered by neither stay NaN (evaluate_3dspline treats them
+       as 0).
 
     Parameters
     ----------
-    breadsPSF_basename_init : str
-        BreadsPSF of the bright star. A bare file name is looked for in $BREADS_DATA/BreadsPSF; a full path is used
-        as is. Its X and Y grid are used for the merged BreadsPSF.
-    J1757132_breadsPSF_basename : str
-        BreadsPSF of the faint star (flux reference), same convention for the path.
-    breadsPSF_combined_init_basename : str
-        Output merged BreadsPSF, same convention for the path. A .gif preview is saved next to it.
-    spline3d_filename_combined : str
-        Output file for the merged 3D spline (SPLINE_PARAS0, SPLINE_PARAS0_ERR, SPLINE_PARAS0_MERR, WV_NODES, X_NODES,
-        Y_NODES, BREADS), in the format of a 3D spline file of the utility folder so it can be evaluated like one.
-        Two preview plots of the merge (_combination_cut_preview.png and _combination_im_preview.png) are saved in
-        its folder.
+    outer_psf : str or list of str
+        Full path(s) of the outer PSF: BreadsPSF files or 3D spline files of the utility folder (e.g. the _extrapolated
+        copies of the initial star subtraction 3D splines).
+    inner_psf : str
+        Full path of the inner PSF, the flux reference (same kinds of files).
+    merged_spline3d_filename : str
+        Output merged 3D spline file (SPLINE_PARAS0, SPLINE_PARAS0_ERR, SPLINE_PARAS0_MERR, WV_NODES, X_NODES,
+        Y_NODES, BREADS), with a gif of the model next to it (save_3dspline_model_gif, as in the utility folder) and
+        two preview plots (_merge_cut_preview.png, _merge_im_preview.png).
+    OWA_inner : float
+        Square radius (arcsec, scaled) beyond which the inner PSF is not used (step 4).
+    IWA_outer : float
+        Square radius (arcsec, scaled) inside which the outer PSF is not used (step 3). Must be <= OWA_inner, so that
+        the two PSFs overlap or touch.
+    IWA_scaling, OWA_scaling : float
+        Square radii (arcsec, scaled) of the region where the scaling factor of the outer PSF is fitted (step 2).
+    mask_charge_transfer_radius_outer : float
+        Size of the charge transfer region of the outer PSF (arcsec, scaled), see steps 3 and 4. Default 0 (none).
+    outer_psf_combined_filename : str or None
+        Output file of step 0, only written when several outer PSF files are given. Default:
+        merged_spline3d_filename with the suffix _outer_psf.
+    overwrite : bool
+        Recompute the merged 3D spline even if it exists (otherwise the file name is returned right away).
+    gif_numthreads : int
+        Number of processes for the gifs.
+
+    Returns
+    -------
+    merged_spline3d_filename : str
+    """
+    if not overwrite and os.path.exists(merged_spline3d_filename):
+        return merged_spline3d_filename
+    if isinstance(outer_psf, str):
+        outer_psf = [outer_psf]
+    if IWA_outer > OWA_inner:
+        raise ValueError(f"IWA_outer ({IWA_outer}) > OWA_inner ({OWA_inner}): no PSF between the two.")
+    if IWA_scaling >= OWA_scaling:
+        raise ValueError(f"IWA_scaling ({IWA_scaling}) >= OWA_scaling ({OWA_scaling}).")
+    mctr = mask_charge_transfer_radius_outer
+    out_dir = os.path.dirname(merged_spline3d_filename)
+    out_stem = os.path.basename(merged_spline3d_filename).replace(".fits", "")
+
+    ## Read the inner PSF and the outer PSF file(s)
+    psfs = []
+    for filename in [inner_psf] + list(outer_psf):
+        print("merge_3dsplines: reading", filename, flush=True)
+        with fits.open(filename) as hdulist:
+            key = "SPLINE_PARAS" if "SPLINE_PARAS" in hdulist else "SPLINE_PARAS0"
+            psfs.append(dict(filename=filename,
+                             header=hdulist["BREADS"].header.copy(),
+                             paras=hdulist[key].data.astype(float),
+                             paras_err=hdulist[key + "_ERR"].data.astype(float),
+                             merr=hdulist[key + "_MERR"].data.astype(float) if key + "_MERR" in hdulist else None,
+                             spline3d=Spline3D.from_hdulist(hdulist)))
+    inner = psfs[0]
+    outers = psfs[1:]
+    spline3d_in = inner["spline3d"]
+    spline3d = outers[0]["spline3d"]  # the merged PSF is on the outer PSF grid
+
+    # Same basis and wavelength nodes for all; same x/y nodes for the outer PSF files
+    for psf in psfs[1:] + [inner]:
+        sp = psf["spline3d"]
+        if sp.basis != spline3d.basis or sp.degree != spline3d.degree or not np.allclose(sp.wv_nodes, spline3d.wv_nodes):
+            raise ValueError(f"Different spline basis or wavelength nodes: {psf['filename']} and {outers[0]['filename']}")
+    for psf in outers[1:]:
+        sp = psf["spline3d"]
+        if not (np.allclose(sp.x_nodes, spline3d.x_nodes) and np.allclose(sp.y_nodes, spline3d.y_nodes)):
+            raise ValueError(f"Different x/y nodes: {psf['filename']} and {outers[0]['filename']}")
+
+    # Header of the merged PSF: BREADS header of the first outer PSF file, without the structural cards (the BREADS
+    # header of a BreadsPSF is its primary header)
+    header = outers[0]["header"]
+    for card in ["SIMPLE", "XTENSION", "BITPIX", "NAXIS", "EXTEND", "PCOUNT", "GCOUNT", "EXTNAME"]:
+        header.remove(card, ignore_missing=True, remove_all=True)
+
+    ## 0. Outer PSF files combined with an inverse-variance weighted mean
+    if len(outers) == 1:
+        paras_out = outers[0]["paras"]
+        err_out = outers[0]["paras_err"]
+        merr_out = outers[0]["merr"]
+    else:
+        paras_out, err_out, merr_out, n_used = _inverse_variance_mean(
+            [psf["paras"] for psf in outers], [psf["paras_err"] for psf in outers], [psf["merr"] for psf in outers])
+        counts = {k: int(np.sum(n_used[0, 0, 0] == k)) for k in range(len(outers) + 1)}
+        print(f"merge_3dsplines: {len(outers)} outer PSF files combined; number of spatial nodes covered by 0, 1, 2... "
+              f"of them (first parity copy and wavelength node): {counts}", flush=True)
+        for k, psf in enumerate(outers):
+            header[f"MRGOUT{k}"] = os.path.basename(psf["filename"])  # merge: outer PSF file k
+        if outer_psf_combined_filename is None:
+            outer_psf_combined_filename = merged_spline3d_filename.replace(".fits", "_outer_psf.fits")
+        _write_spline_file(outer_psf_combined_filename, paras_out, err_out, merr_out, spline3d, header,
+                           extra_hdus=[fits.ImageHDU(data=n_used.astype(np.int16), name="N_USED")])
+        print("merge_3dsplines: combined outer PSF", outer_psf_combined_filename, flush=True)
+        save_3dspline_model_gif(outer_psf_combined_filename, max_cores=gif_numthreads)
+
+    ## 1. Inner PSF on the outer PSF nodes and stamps
+    x_in, y_in = np.asarray(spline3d_in.x_nodes), np.asarray(spline3d_in.y_nodes)
+    x_out, y_out = np.asarray(spline3d.x_nodes), np.asarray(spline3d.y_nodes)
+    ix0 = int(np.argmin(np.abs(x_out - x_in[0])))  # index of the first inner node in the outer grid
+    iy0 = int(np.argmin(np.abs(y_out - y_in[0])))
+    if (ix0 + x_in.size > x_out.size or iy0 + y_in.size > y_out.size
+            or not np.allclose(x_out[ix0:ix0 + x_in.size], x_in, rtol=0, atol=1e-6)
+            or not np.allclose(y_out[iy0:iy0 + y_in.size], y_in, rtol=0, atol=1e-6)):
+        raise ValueError("The inner PSF nodes are not consecutive nodes of the outer PSF grid.")
+    same_stamps = (x_in.size == x_out.size and y_in.size == y_out.size
+                   and sorted(spline3d_in.stamps()) == sorted(spline3d.stamps()))
+    if same_stamps:
+        paras_in, err_in, merr_in = inner["paras"], inner["paras_err"], inner["merr"]
+    else:
+        if spline3d.basis not in ("cardinal", "catmull_rom"):
+            raise ValueError("Re-laying the inner PSF on the outer PSF stamps needs the cardinal or catmull_rom basis.")
+        print(f"merge_3dsplines: inner PSF re-laid on the outer PSF stamps (x nodes {ix0}-{ix0 + x_in.size - 1}, "
+              f"y nodes {iy0}-{iy0 + y_in.size - 1} of {x_out.size}x{y_out.size})", flush=True)
+        relaid = []
+        for arr in [inner["paras"], inner["paras_err"], inner["merr"]]:
+            if arr is None:
+                relaid.append(None)
+                continue
+            # One value per node, from the inner PSF stamp whose inner region holds the node
+            node_values = np.full(paras_out.shape[2:], np.nan)
+            for (k0, k1, k2, k3, l0, l1, l2, l3, m0, m1) in spline3d_in.stamps():
+                node_values[:, iy0 + l1:iy0 + l2 + 1, ix0 + k1:ix0 + k2 + 1] = arr[m0, m1, :, l1:l2 + 1, k1:k2 + 1]
+            # Copied over the extended node range of each outer PSF stamp, in its parity copy
+            arr_relaid = np.full(paras_out.shape, np.nan)
+            for (k0, k1, k2, k3, l0, l1, l2, l3, m0, m1) in spline3d.stamps():
+                arr_relaid[m0, m1, :, l0:l3 + 1, k0:k3 + 1] = node_values[:, l0:l3 + 1, k0:k3 + 1]
+            relaid.append(arr_relaid)
+        paras_in, err_in, merr_in = relaid
+    header["MRGINNER"] = os.path.basename(inner["filename"])  # merge: inner PSF (flux reference)
+
+    # Scaled position of each parameter (the nodes for the cardinal basis), as arrays of the parameter shape
+    wv_pos, y_pos, x_pos = spline3d.param_positions
+    xx, yy = np.meshgrid(x_pos, y_pos)
+    ux = np.broadcast_to(xx, paras_out.shape)
+    uy = np.broadcast_to(yy, paras_out.shape)
+    square_radius = np.maximum(np.abs(ux), np.abs(uy))
+    if mctr > 0:
+        charge_transfer_region = (np.abs(ux) <= mctr) | (np.sqrt(ux ** 2 + uy ** 2) <= 2 * mctr)
+    else:
+        charge_transfer_region = np.zeros(paras_out.shape, dtype=bool)
+
+    ## 2. Scaling of the outer PSF to the inner PSF, one factor per wavelength node
+    fit_region = (np.isfinite(paras_in) & np.isfinite(paras_out) & np.isfinite(err_in) & np.isfinite(err_out)
+                  & (square_radius >= IWA_scaling) & (square_radius < OWA_scaling) & ~charge_transfer_region)
+    scaling = np.full(paras_out.shape[2], np.nan)
+    for k in range(paras_out.shape[2]):
+        p_in = paras_in[:, :, k][fit_region[:, :, k]]
+        p_out = paras_out[:, :, k][fit_region[:, :, k]]
+        e_in = err_in[:, :, k][fit_region[:, :, k]]
+        e_out = err_out[:, :, k][fit_region[:, :, k]]
+        if p_in.size == 0:
+            raise ValueError(f"merge_3dsplines: no parameter to fit the scaling at wavelength node {k}.")
+        # Floor on the errors to avoid a few parameters with tiny errors dominating the fit
+        e_in = np.clip(e_in, np.percentile(e_in, 0.01), None)
+        e_out = np.clip(e_out, np.percentile(e_out, 0.01), None)
+        # The variance of p_in - scaling * p_out is e_in^2 + scaling^2 * e_out^2: the outer PSF errors must be scaled
+        # too, since the two PSFs can be in very different units (e.g. 1e4 for eps Eri). The weights depend on the
+        # scaling, so the fit is iterated, starting from the median ratio.
+        scaling[k] = np.median(p_in / p_out)
+        for iteration in range(10):
+            weights = 1 / (e_in ** 2 + scaling[k] ** 2 * e_out ** 2)
+            scaling[k] = np.sum(weights * p_in * p_out) / np.sum(weights * p_out ** 2)
+        print(f"merge_3dsplines: wavelength node {k} ({wv_pos[k]:.3f} um): scaling {scaling[k]:.4e} from "
+              f"{p_in.size} parameters", flush=True)
+    scaling_5d = scaling[None, None, :, None, None]
+    paras_out_scaled = scaling_5d * paras_out
+    err_out_scaled = np.abs(scaling_5d) * err_out
+    merr_out_scaled = None if merr_out is None else np.abs(scaling_5d) * merr_out
+
+    ## 3. Outer PSF dropped inside IWA_outer and in the charge transfer region
+    drop_outer = (square_radius < IWA_outer) | charge_transfer_region
+    paras_out_scaled[drop_outer] = np.nan
+    err_out_scaled[drop_outer] = np.nan
+
+    ## 4. Inner PSF dropped outside OWA_inner, except in the charge transfer strip
+    drop_inner = (np.abs(ux) > OWA_inner) | ((np.abs(uy) > OWA_inner) & (np.abs(ux) >= mctr))
+    paras_in = np.where(drop_inner, np.nan, paras_in)
+    err_in = np.where(drop_inner, np.nan, err_in)
+
+    ## 5. Inverse-variance weighted mean of the inner PSF and the scaled outer PSF
+    paras_merged, err_merged, merr_merged, n_used = _inverse_variance_mean(
+        [paras_in, paras_out_scaled], [err_in, err_out_scaled], [merr_in, merr_out_scaled])
+
+    ## Preview plots (middle wavelength node, median of the parity copies)
+    k_mid = paras_out.shape[2] // 2
+    iy_mid = np.argmin(np.abs(y_pos))
+    plt.figure(figsize=(8, 5))
+    for arr, label, fmt in [(paras_in, "inner PSF (flux reference), inside OWA_inner", "-"),
+                            (paras_out_scaled, "outer PSF x scaling, outside IWA_outer", "-"),
+                            (paras_merged, "merged", "--")]:
+        plt.plot(x_pos, np.abs(np.nanmedian(arr[:, :, k_mid, iy_mid, :], axis=(0, 1))), fmt, label=label)
+    plt.axvspan(IWA_scaling, OWA_scaling, color="grey", alpha=0.2, label="scaling fit region (x > 0 side)")
+    plt.yscale("log")
+    plt.xlabel("scaled x (arcsec), at y = 0")
+    plt.ylabel("|spline parameter| ([MJy/sr]/[1MJy])")
+    plt.title(f"Cut along x at y = 0, wavelength node {wv_pos[k_mid]:.3f} um")
+    plt.legend(fontsize=8)
+    plt.savefig(os.path.join(out_dir, out_stem + "_merge_cut_preview.png"), dpi=150)
+    plt.close()
+
+    vmax = 4 + np.log10(np.abs(median_abs_deviation(paras_in[np.isfinite(paras_in)])))
+    dx = x_pos[1] - x_pos[0]
+    dy = y_pos[1] - y_pos[0]
+    extent = [x_pos[0] - dx / 2.0, x_pos[-1] + dx / 2.0, y_pos[0] - dy / 2.0, y_pos[-1] + dy / 2.0]
+    plt.figure(figsize=(13, 4.5))
+    for k, (title, arr) in enumerate([("inner PSF, inside OWA_inner", paras_in),
+                                      ("outer PSF x scaling, outside IWA_outer", paras_out_scaled),
+                                      ("merged", paras_merged)]):
+        plt.subplot(1, 3, k + 1)
+        plt.title(title, fontsize=9)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            plt.imshow(np.log10(np.abs(np.nanmedian(arr[:, :, k_mid], axis=(0, 1)))), origin='lower', extent=extent,
+                       vmin=vmax - 6, vmax=vmax)
+        plt.xlabel("scaled x (arcsec)")
+        plt.ylabel("scaled y (arcsec)")
+    plt.suptitle(f"log10 |spline parameters|, wavelength node {wv_pos[k_mid]:.3f} um")
+    plt.savefig(os.path.join(out_dir, out_stem + "_merge_im_preview.png"), dpi=150)
+    plt.close()
+
+    ## Merged 3D spline file and its gif
+    for k, scaling_k in enumerate(scaling):
+        header[f"MRGSCL{k}"] = (float(scaling_k), f"merge: outer PSF scaling, wv node {k}")
+    header["MRGOWAI"] = (float(OWA_inner), "merge: OWA_inner (arcsec)")
+    header["MRGIWAO"] = (float(IWA_outer), "merge: IWA_outer (arcsec)")
+    header["MRGIWAS"] = (float(IWA_scaling), "merge: IWA_scaling (arcsec)")
+    header["MRGOWAS"] = (float(OWA_scaling), "merge: OWA_scaling (arcsec)")
+    header["MRGCTR"] = (float(mctr), "merge: mask_charge_transfer_radius_outer")
+    _write_spline_file(merged_spline3d_filename, paras_merged, err_merged, merr_merged, spline3d, header)
+    save_3dspline_model_gif(merged_spline3d_filename, max_cores=gif_numthreads)
+    print("merge_3dsplines: merged 3D spline", merged_spline3d_filename, flush=True)
+    return merged_spline3d_filename
+
+
+def merge_breadspsfs(outer_psf, inner_psf, merged_breadspsf_filename, merged_spline3d_filename, x_vec, y_vec,
+                     wv_sampling, OWA_inner, IWA_outer, IWA_scaling, OWA_scaling, mask_charge_transfer_radius_outer=0,
+                     outer_psf_combined_filename=None, numthreads=1, overwrite=False):
+    """
+    Merge an outer PSF (one or several files) with an inner PSF, the flux reference (merge_3dsplines, see there for the
+    steps and the parameters), then evaluate the merged 3D spline on the (x_vec, y_vec, wv_sampling) grid and save it
+    as a BreadsPSF (merged_breadspsf_filename, full path), with a .gif preview next to it.
+
+    The inner PSF is the flux reference: its core is not saturated and it is calibrated in [MJy/sr]/[1MJy]. The merged
+    BreadsPSF inherits that calibration. The outer PSF gives the wings; it is scaled to the inner PSF, one factor per
+    wavelength node, so it can be in other units. All paths are full paths (no lookup in $BREADS_DATA/BreadsPSF).
+
+    Nothing is done if the merged BreadsPSF already exists and overwrite is False. The merged 3D spline file is reused
+    if it exists and overwrite is False.
+
+    Parameters
+    ----------
+    outer_psf : str or list of str
+        Outer PSF file(s), giving the wings: BreadsPSF files or 3D spline files of the utility folder. Several files
+        are combined with an inverse-variance weighted mean first (see merge_3dsplines, step 0).
+    inner_psf : str
+        Inner PSF file, the flux reference. Its x/y node grid can be smaller than the outer PSF one.
+    merged_breadspsf_filename : str
+        Output merged BreadsPSF (EPSFS, EPSFS_ERR, WAVE, X, Y, nodes, SPLINE_PARAS, SPLINE_PARAS_ERR,
+        SPLINE_PARAS_MERR), with the BREADS header of the merged 3D spline (MRG* cards) as primary header.
+    merged_spline3d_filename : str
+        Output merged 3D spline file (see merge_3dsplines). On the outer PSF node grid.
     x_vec, y_vec : np.ndarray
-        Grid on which the merged spline is evaluated (arcsec). Should match the X and Y grid of the bright star
-        BreadsPSF.
+        Grid on which the merged spline is evaluated (arcsec).
     wv_sampling : np.ndarray
         Wavelengths at which the merged spline is evaluated (micron).
-    mask_charge_transfer_radius : float
-        Size of the charge transfer region in scaled coordinates (arcsec), see steps 2 and 3. Default 0 (no mask).
-    dist_mask : float or None
-        Half-width of the box where the faint star is used, in scaled coordinates (arcsec). Default: the largest |X|
-        of the faint star BreadsPSF grid.
+    OWA_inner, IWA_outer, IWA_scaling, OWA_scaling, mask_charge_transfer_radius_outer, outer_psf_combined_filename :
+        See merge_3dsplines.
     numthreads : int
-        Number of processes used to evaluate the merged spline.
+        Number of processes used to evaluate the merged spline and make the gifs.
     overwrite : bool
-        Recompute the merged BreadsPSF even if it exists.
+        Recompute the merged 3D spline and BreadsPSF even if they exist.
 
     Returns
     -------
     None. The merged BreadsPSF and the merged 3D spline are written to disk.
     """
-    BREADS_DATA_ENV = os.getenv('BREADS_DATA')
-    breadsPSF_combined_init_path = os.path.join(BREADS_DATA_ENV, "BreadsPSF", breadsPSF_combined_init_basename)
-    utils_dir = os.path.dirname(spline3d_filename_combined)
-    if overwrite or not os.path.exists(breadsPSF_combined_init_path):  # combine faint and bright star breadsPSFs
+    if not overwrite and os.path.exists(merged_breadspsf_filename):
+        return
+    merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, IWA_outer, IWA_scaling, OWA_scaling,
+                    mask_charge_transfer_radius_outer=mask_charge_transfer_radius_outer,
+                    outer_psf_combined_filename=outer_psf_combined_filename, overwrite=overwrite,
+                    gif_numthreads=numthreads)
 
-        breadsPSF_path = os.path.join(BREADS_DATA_ENV, "BreadsPSF", J1757132_breadsPSF_basename)
-        print(breadsPSF_path)
-        hdulist = fits.open(breadsPSF_path)
-        psf0_X = hdulist['X'].data
-        spline3d_paras0 = hdulist['SPLINE_PARAS'].data
-        spline3d_paras_err0 = hdulist['SPLINE_PARAS_ERR'].data
-        spline3d_merr_paras0 = hdulist['SPLINE_PARAS_MERR'].data if 'SPLINE_PARAS_MERR' in hdulist else None
-        spline3d0 = Spline3D.from_hdulist(hdulist)
-        # J1757132_breadspsf_unit = hdulist['EPSFS'].header['BUNIT']
-        hdulist.close()
+    with fits.open(merged_spline3d_filename) as hdulist:
+        spline3d = Spline3D.from_hdulist(hdulist)
+        header = hdulist["BREADS"].header.copy()
+        paras = hdulist["SPLINE_PARAS0"].data
+        paras_err = hdulist["SPLINE_PARAS0_ERR"].data
+        merr = hdulist["SPLINE_PARAS0_MERR"].data if "SPLINE_PARAS0_MERR" in hdulist else None
 
-        if dist_mask is None:
-            dist_mask = np.nanmax(np.abs(psf0_X))
+    breadspsf, breadspsf_err = evaluate_3dspline_grid(x_vec, y_vec, wv_sampling, merged_spline3d_filename,
+                                                      max_cores=numthreads)
 
-        breadsPSF_path = os.path.join(BREADS_DATA_ENV, "BreadsPSF", breadsPSF_basename_init)
-        print(breadsPSF_path)
-        hdulist = fits.open(breadsPSF_path)
-        breadspsf_header = hdulist[0].header
-        spline3d_paras1 = hdulist['SPLINE_PARAS'].data
-        spline3d_paras_err1 = hdulist['SPLINE_PARAS_ERR'].data
-        spline3d_merr_paras1 = hdulist['SPLINE_PARAS_MERR'].data if 'SPLINE_PARAS_MERR' in hdulist else None
-        psf1_X = hdulist['X'].data
-        psf1_Y = hdulist['Y'].data
-        wv1_sampling = hdulist['WAVE'].data
-        spline3d1 = Spline3D.from_hdulist(hdulist)
-        # breadspsf_unit = hdulist['EPSFS'].header['BUNIT']
-        hdulist.close()
+    units = fits.Header({'BUNIT': "[MJy/sr]/[1MJy]"})
+    hdulist = fits.HDUList()
+    hdulist.append(fits.PrimaryHDU(header=header))
+    hdulist.append(fits.ImageHDU(data=breadspsf, name='EPSFS', header=units))
+    hdulist.append(fits.ImageHDU(data=breadspsf_err, name='EPSFS_ERR', header=units))
+    hdulist.append(fits.ImageHDU(data=wv_sampling, name='WAVE'))
+    x_grid, y_grid = np.meshgrid(x_vec, y_vec)
+    hdulist.append(fits.ImageHDU(data=x_grid, name='X'))
+    hdulist.append(fits.ImageHDU(data=y_grid, name='Y'))
+    for hdu in spline3d.to_hdus():  # wv_nodes, x_nodes, y_nodes
+        hdulist.append(hdu)
+    hdulist.append(fits.ImageHDU(data=paras, name='SPLINE_PARAS', header=units))
+    hdulist.append(fits.ImageHDU(data=paras_err, name='SPLINE_PARAS_ERR', header=units))
+    if merr is not None:
+        hdulist.append(fits.ImageHDU(data=merr, name='SPLINE_PARAS_MERR', header=units))
+    hdulist.writeto(merged_breadspsf_filename, overwrite=True)
+    hdulist.close()
 
-        if spline3d0.basis != spline3d1.basis or spline3d0.degree != spline3d1.degree:
-            raise Exception(f"BreadsPSF spline bases are different: {spline3d0} and {spline3d1}.")
-        if not np.allclose(spline3d0.wv_nodes, spline3d1.wv_nodes):
-            raise Exception("BreadsPSF wv_nodes are different.")
-        if not np.allclose(spline3d0.x_nodes, spline3d1.x_nodes):
-            raise Exception("BreadsPSF x_nodes are different.")
-        if not np.allclose(spline3d0.y_nodes, spline3d1.y_nodes):
-            raise Exception("BreadsPSF y_nodes are different.")
-
-        # Spatial position associated with each spline parameter (the nodes for the cardinal basis)
-        wv_pos1, y_pos1, x_pos1 = spline3d1.param_positions
-        xx, yy = np.meshgrid(x_pos1, y_pos1)
-        rr = np.sqrt(xx ** 2 + yy ** 2)
-        xx = np.tile(xx[None, :, :], (2,2,np.size(wv_pos1), 1, 1))
-        yy = np.tile(yy[None, :, :], (2,2,np.size(wv_pos1), 1, 1))
-        rr = np.tile(rr[None, :, :], (2,2,np.size(wv_pos1), 1, 1))
-        # Parameters used to fit the scaling of the bright star to the faint star: finite in both, inside the box
-        # where the faint star is used, outside the charge transfer region
-        good = (np.isfinite(spline3d_paras0) & np.isfinite(spline3d_paras1)
-                & np.isfinite(spline3d_paras_err0) & np.isfinite(spline3d_paras_err1)
-                & (np.abs(xx) < dist_mask) & (np.abs(yy) < dist_mask)
-                & (np.abs(xx) >= mask_charge_transfer_radius) & (rr >= 2 * mask_charge_transfer_radius))
-
-        # One scaling factor per wavelength node: the ratio of the two PSFs changes with wavelength (the faint star is
-        # the flux reference)
-        n_wv_params = spline3d_paras0.shape[2]
-        scaling = np.full(n_wv_params, np.nan)
-        for k in range(n_wv_params):
-            good_k = np.zeros_like(good)
-            good_k[:, :, k] = good[:, :, k]
-            if not np.any(good_k):
-                raise ValueError(f"merge_breadspsfs: no parameter to fit the scaling at wavelength node {k}.")
-            # Floor on the errors to avoid a few parameters with tiny errors dominating the fit
-            err0 = np.clip(spline3d_paras_err0[good_k], np.percentile(spline3d_paras_err0[good_k], 0.01), None)
-            err1 = np.clip(spline3d_paras_err1[good_k], np.percentile(spline3d_paras_err1[good_k], 0.01), None)
-            num = np.nansum(spline3d_paras0[good_k] * spline3d_paras1[good_k] / (err0 ** 2 + err1 ** 2))
-            denum = np.nansum(spline3d_paras1[good_k] ** 2 / (err0 ** 2 + err1 ** 2))
-            scaling[k] = num / denum
-        print("merge_breadspsfs: scaling factors per wavelength node:", scaling)
-
-        scaling_5d = scaling[None, None, :, None, None]
-        spline3d_paras1_scaled = scaling_5d * spline3d_paras1
-        spline3d_paras1_scaled_err = scaling_5d * spline3d_paras_err1
-
-        where_mask = np.where((np.abs(xx) <= mask_charge_transfer_radius) | (rr <= (2 * mask_charge_transfer_radius)) |
-                              ~np.isfinite(spline3d_paras1_scaled) | ~np.isfinite(spline3d_paras1_scaled_err))
-        spline3d_paras1_scaled[where_mask] = np.nan
-        spline3d_paras1_scaled_err[where_mask] = np.nan
-        where_mask = np.where((np.abs(xx) > dist_mask) | ((np.abs(yy) > dist_mask) & (np.abs(xx) >= mask_charge_transfer_radius)) |
-                              ~np.isfinite(spline3d_paras0) | ~np.isfinite(spline3d_paras_err0))
-        spline3d_paras0[where_mask] = np.nan
-        spline3d_paras_err0[where_mask] = np.nan
-
-        arr_tmp = np.concatenate([spline3d_paras0[None,:, :, :, :, :], spline3d_paras1_scaled[None,:, :, :, :, :]], axis=0)
-        arr_err_tmp = np.concatenate([spline3d_paras_err0[None,:, :, :, :, :], spline3d_paras1_scaled_err[None,:, :, :, :, :]],axis=0)
-
-        denum = np.nansum(1 / arr_err_tmp ** 2, axis=0)
-        spline3d_paras_combined = np.nansum(arr_tmp / arr_err_tmp ** 2, axis=0) / denum
-        spline3d_paras_combined_err = 1 / np.sqrt(denum)
-
-        # Model error of the combination: inverse variance combination of the model errors of the two PSFs (with the
-        # same masks). For the cardinal basis, SPLINE_PARAS_MERR = SPLINE_PARAS_ERR and this is the error above.
-        if spline3d_merr_paras0 is not None and spline3d_merr_paras1 is not None:
-            merr0 = np.where(np.isfinite(spline3d_paras0), spline3d_merr_paras0, np.nan)
-            merr1 = np.where(np.isfinite(spline3d_paras1_scaled), np.abs(scaling_5d) * spline3d_merr_paras1, np.nan)
-            spline3d_merr_paras_combined = 1 / np.sqrt(np.nansum(1 / np.concatenate([merr0[None], merr1[None]]) ** 2, axis=0))
-        else:
-            spline3d_merr_paras_combined = None
-
-        plt.figure()
-        mid_id = spline3d_paras0.shape[3]//2
-        plt.errorbar(spline3d0.param_positions[2], np.nanmedian(spline3d_paras0,axis=(0,1))[2, mid_id, :],
-                     yerr=np.nanmedian(spline3d_paras_err0,axis=(0,1))[2, mid_id, :],
-                     label='J1757132 (faint)', fmt="")
-        plt.errorbar(x_pos1, np.nanmedian(spline3d_paras1_scaled,axis=(0,1))[2, mid_id, :],
-                     yerr=np.nanmedian(spline3d_paras1_scaled_err,axis=(0,1))[2, mid_id, :],
-                     label='scaled HD163466', fmt="")
-        plt.errorbar(x_pos1, np.nanmedian(spline3d_paras_combined,axis=(0,1))[2, mid_id, :],
-                     yerr=np.nanmedian(spline3d_paras_combined_err,axis=(0,1))[2, mid_id, :],
-                     label='Combined', fmt="--")
-        plt.yscale("log")
-        plt.xlim([-1.4, 1.4])
-        plt.xlabel("ifu x")
-        plt.ylabel("Flux ([MJy/sr]/[1MJy])")
-        plt.gca().invert_xaxis()
-        plt.legend()
-
-        plt.savefig(os.path.join(utils_dir, breadsPSF_combined_init_basename.replace(".fits", "_combination_cut_preview.png")),dpi=200)
-
-        vmax = 4+np.log10(np.abs(median_abs_deviation(spline3d_paras0[np.where(np.isfinite(spline3d_paras0))])))
-        dx = x_pos1[1] - x_pos1[0]
-        dy = y_pos1[1] - y_pos1[0]
-        extent = [x_pos1[0] - dx / 2.0, x_pos1[-1] + dx / 2.0, y_pos1[0] - dy / 2.0, y_pos1[-1] + dy / 2.0]
-        plt.figure()
-        plt.subplot(1, 3, 1)
-        plt.title("First PSF")
-        plt.imshow(np.log10(np.abs(np.nanmedian(spline3d_paras0,axis=(0,1))[2, :, :])), origin='lower', extent=extent)
-        plt.clim([vmax-6, vmax])
-        plt.gca().invert_xaxis()
-
-        plt.subplot(1, 3, 2)
-        plt.title("Second PSF")
-        plt.imshow(np.log10(np.abs(np.nanmedian(spline3d_paras1_scaled,axis=(0,1))[2, :, :])), origin='lower', extent=extent)
-        plt.clim([vmax-6, vmax])
-        plt.gca().invert_xaxis()
-
-        plt.subplot(1, 3, 3)
-        plt.title("Combined")
-        plt.imshow(np.log10(np.abs(np.nanmedian(spline3d_paras_combined,axis=(0,1))[2, :, :])), origin='lower', extent=extent)
-        plt.clim([vmax-6, vmax])
-        plt.gca().invert_xaxis()
-        # plt.show()
-
-        plt.savefig(os.path.join(utils_dir, breadsPSF_combined_init_basename.replace(".fits", "_combination_im_preview.png")),dpi=200)
-
-        # Scaling factors of the bright star, one per wavelength node
-        for k, scaling_k in enumerate(scaling):
-            breadspsf_header[f"MRGSCL{k}"] = (float(scaling_k), f"merge: bright star scaling, wv node {k}")
-
-        # save combined:
-        hdulist = fits.HDUList()
-        hdulist.append(fits.PrimaryHDU())
-        hdulist.append(fits.ImageHDU(data=spline3d_paras_combined, name='SPLINE_PARAS0'))
-        hdulist.append(fits.ImageHDU(data=spline3d_paras_combined_err, name='SPLINE_PARAS0_ERR'))
-        if spline3d_merr_paras_combined is not None:
-            hdulist.append(fits.ImageHDU(data=spline3d_merr_paras_combined, name='SPLINE_PARAS0_MERR'))
-        for hdu in spline3d1.to_hdus(): # wv_nodes, x_nodes, y_nodes
-            hdulist.append(hdu)
-        hdulist.append(fits.ImageHDU(header=spline3d1.update_header(breadspsf_header), name='BREADS'))
-        hdulist.writeto(spline3d_filename_combined, overwrite=True)
-        hdulist.close()
-
-        _out = evaluate_3dspline_grid(x_vec, y_vec, wv_sampling, spline3d_filename_combined,
-                                      max_cores=numthreads)
-        breadspsf, breadspsf_err = _out
-
-        units = fits.Header({'BUNIT': "[MJy/sr]/[1MJy]"})
-        hdulist = fits.HDUList()
-        hdulist.append(fits.PrimaryHDU(header=breadspsf_header))
-        hdulist.append(fits.ImageHDU(data=breadspsf, name='EPSFS', header=units))
-        hdulist.append(fits.ImageHDU(data=breadspsf_err, name='EPSFS_ERR', header=units))
-        hdulist.append(fits.ImageHDU(data=wv_sampling, name='WAVE'))
-        hdulist.append(fits.ImageHDU(data=psf1_X, name='X'))
-        hdulist.append(fits.ImageHDU(data=psf1_Y, name='Y'))
-        for hdu in spline3d1.to_hdus(): # wv_nodes, x_nodes, y_nodes
-            hdulist.append(hdu)
-        hdulist.append(fits.ImageHDU(data=spline3d_paras_combined, name='SPLINE_PARAS', header=units))
-        hdulist.append(fits.ImageHDU(data=spline3d_paras_combined_err, name='SPLINE_PARAS_ERR', header=units))
-        if spline3d_merr_paras_combined is not None:
-            hdulist.append(fits.ImageHDU(data=spline3d_merr_paras_combined, name='SPLINE_PARAS_MERR', header=units))
-        hdulist.writeto(breadsPSF_combined_init_path, overwrite=True)
-        hdulist.close()
-
-        dx = x_vec[1] - x_vec[0]
-        dy = y_vec[1] - y_vec[0]
-        extent = [x_vec[0] - dx / 2.0, x_vec[-1] + dx / 2.0, y_vec[0] - dy / 2.0, y_vec[-1] + dy / 2.0]
-        vmax = 4 + np.log10(np.abs(median_abs_deviation(breadspsf[np.where(np.isfinite(breadspsf))])))
-        save_cube_as_gif(np.log10(np.abs(breadspsf[::50])),
-                         filename=breadsPSF_combined_init_path.replace(".fits", ".gif"),
+    dx = x_vec[1] - x_vec[0]
+    dy = y_vec[1] - y_vec[0]
+    extent = [x_vec[0] - dx / 2.0, x_vec[-1] + dx / 2.0, y_vec[0] - dy / 2.0, y_vec[-1] + dy / 2.0]
+    vmax = 4 + np.log10(np.abs(median_abs_deviation(breadspsf[np.isfinite(breadspsf)])))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        save_cube_as_gif(np.log10(np.abs(breadspsf[::50])), filename=merged_breadspsf_filename.replace(".fits", ".gif"),
                          fps=24, vmin=vmax - 6, vmax=vmax, extent=extent, wv_nodes=wv_sampling[::50], dpi=100)
