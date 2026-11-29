@@ -588,10 +588,11 @@ def test_extrapolate_3dspline_edge_paras_two_detectors():
     np.testing.assert_allclose(new2[:, :, 0], paras2[:, :, 0], rtol=1e-10)
 
     # Error of the joint fit (weighted, default): compared with the covariance of np.polyfit for one parameter;
-    # the model error is propagated the same way (here from the same errors)
+    # the model error is propagated the same way (here from the same errors). edge_flux="fitted" so that the edge
+    # total is that of the original slice.
     joint1, joint1_err, joint1_merr = extrapolate_3dspline_edge_paras(wv1, corrupted1, errors1, errors1, [-1],
-                                                                      other_wv_positions=wv2, other_paras=corrupted2,
-                                                                      other_paras_err=errors2)
+                                                                      edge_flux="fitted", other_wv_positions=wv2,
+                                                                      other_paras=corrupted2, other_paras_err=errors2)
     totals1 = np.array([np.sum(corrupted1[:, :, k]) for k in range(5)])
     totals2 = np.array([np.sum(corrupted2[:, :, k]) for k in range(5)])
     joint_wvs = np.concatenate([wv1[1:-1], wv2[1:-1]])
@@ -636,6 +637,11 @@ def test_extrapolate_3dspline_edge_paras_two_detectors():
     np.testing.assert_allclose(np.sum(joint_pl[:, :, -1]), np.exp(np.polyval(log_line, np.log(wv1[-1]))), rtol=1e-8)
     single_line = np.polyfit(np.log(wv1[1:-1]), np.log(totals1[1:-1]), 1)
     assert abs(np.sum(joint_pl[:, :, -1]) / np.exp(np.polyval(single_line, np.log(wv1[-1]))) - 1) > 1e-3
+
+    # The default edge_flux is "powerlaw"
+    default_pl, _, _ = extrapolate_3dspline_edge_paras(wv1, corrupted1, errors1, None, [-1], other_wv_positions=wv2,
+                                                       other_paras=bent2, other_paras_err=errors2 * 1.1)
+    np.testing.assert_array_equal(default_pl, joint_pl)
 
     # Overlapping middle wavelengths or different spatial shapes are refused
     with pytest.raises(ValueError):

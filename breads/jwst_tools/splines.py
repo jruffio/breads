@@ -922,7 +922,7 @@ def _apply_fit_weights(weights, shapes, shape_errors, shape_merrs):
     return fitted, fitted_err, fitted_merr
 
 
-def extrapolate_3dspline_edge_paras(wv_positions, paras, paras_err, paras_merr, edge_indices, edge_flux="fitted",
+def extrapolate_3dspline_edge_paras(wv_positions, paras, paras_err, paras_merr, edge_indices, edge_flux="powerlaw",
                                     other_wv_positions=None, other_paras=None, other_paras_err=None,
                                     other_paras_merr=None, joint_degree=2, weighted=True):
     """
@@ -974,12 +974,12 @@ def extrapolate_3dspline_edge_paras(wv_positions, paras, paras_err, paras_merr, 
         Slices to replace: 0 (first) and/or -1 (last).
     edge_flux : str
         Total of the new edge slice.
-        "fitted" (default): the total of the original edge slice. The detailed shape of a poorly constrained node is
+        "fitted": the total of the original edge slice. The detailed shape of a poorly constrained node is
             noisy, but its total is constrained by the data over the neighbouring wavelengths; no assumption on the
             spectrum.
-        "powerlaw": a power law (line in log(total) vs log(wavelength)) fitted to the totals of the middle slices.
-            For the edge facing the other detector (if other_paras is given), the middle slices of both detectors
-            are fitted together (interpolation across the gap); otherwise, those of this detector only
+        "powerlaw" (default): a power law (line in log(total) vs log(wavelength)) fitted to the totals of the middle
+            slices. For the edge facing the other detector (if other_paras is given), the middle slices of both
+            detectors are fitted together (interpolation across the gap); otherwise, those of this detector only
             (extrapolation). Assumes a smooth stellar continuum; no stellar spectrum needed. The totals of the
             spline parameters go as flux / wavelength^2 (surface brightness on spatial nodes scaled with wavelength),
             which a power law follows well: on J1757132 (program 3399), the power law through both detectors
