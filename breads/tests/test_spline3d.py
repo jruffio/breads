@@ -565,9 +565,9 @@ def _two_detector_paras(wv, quadratic, scale, nan_position=None):
 def test_extrapolate_3dspline_edge_paras_two_detectors():
     wv1 = np.linspace(2.85, 4.12, 5)
     wv2 = np.linspace(4.07, 5.30, 5)
-    # Same PSF shape seen by the two detectors, different flux scales
+    # Same PSF and same star seen by the two detectors (totals on one power law across both)
     paras1 = _two_detector_paras(wv1, quadratic=0.05, scale=100.0)
-    paras2 = _two_detector_paras(wv2, quadratic=0.05, scale=30.0)
+    paras2 = _two_detector_paras(wv2, quadratic=0.05, scale=100.0)
     errors1 = np.abs(paras1) * 0.01
     errors2 = np.abs(paras2) * 0.01
     corrupted1 = paras1.copy()
@@ -618,11 +618,24 @@ def test_extrapolate_3dspline_edge_paras_two_detectors():
     np.testing.assert_allclose(both1[:, :, 0], single_both1[:, :, 0], rtol=1e-12)
 
     # Position not fitted in the other detector: the line through this detector is used (exact here, constant shape)
-    paras2_nan = _two_detector_paras(wv2, quadratic=0.05, scale=30.0, nan_position=(1, 1))
+    paras2_nan = _two_detector_paras(wv2, quadratic=0.05, scale=100.0, nan_position=(1, 1))
     new1, _, _ = extrapolate_3dspline_edge_paras(wv1, corrupted1, errors1, None, [-1], edge_flux="powerlaw",
                                                  other_wv_positions=wv2, other_paras=paras2_nan,
                                                  other_paras_err=np.abs(paras2_nan) * 0.01)
     np.testing.assert_allclose(new1[:, :, -1], paras1[:, :, -1], rtol=1e-10)
+
+    # powerlaw edge total of the inner edge: power law through the middle totals of both detectors. With a bend in
+    # the totals between the detectors, it differs from the power law through this detector only.
+    bent2 = corrupted2 * 1.1
+    joint_pl, _, _ = extrapolate_3dspline_edge_paras(wv1, corrupted1, errors1, None, [-1], edge_flux="powerlaw",
+                                                     other_wv_positions=wv2, other_paras=bent2,
+                                                     other_paras_err=errors2 * 1.1)
+    totals2_bent = np.array([np.sum(bent2[:, :, k]) for k in range(5)])
+    log_line = np.polyfit(np.log(np.concatenate([wv1[1:-1], wv2[1:-1]])),
+                          np.log(np.concatenate([totals1[1:-1], totals2_bent[1:-1]])), 1)
+    np.testing.assert_allclose(np.sum(joint_pl[:, :, -1]), np.exp(np.polyval(log_line, np.log(wv1[-1]))), rtol=1e-8)
+    single_line = np.polyfit(np.log(wv1[1:-1]), np.log(totals1[1:-1]), 1)
+    assert abs(np.sum(joint_pl[:, :, -1]) / np.exp(np.polyval(single_line, np.log(wv1[-1]))) - 1) > 1e-3
 
     # Overlapping middle wavelengths or different spatial shapes are refused
     with pytest.raises(ValueError):

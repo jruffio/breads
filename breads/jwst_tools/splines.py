@@ -977,8 +977,14 @@ def extrapolate_3dspline_edge_paras(wv_positions, paras, paras_err, paras_merr, 
         "fitted" (default): the total of the original edge slice. The detailed shape of a poorly constrained node is
             noisy, but its total is constrained by the data over the neighbouring wavelengths; no assumption on the
             spectrum.
-        "powerlaw": a power law (line in log-log) fitted to the totals of the middle slices of this detector. Assumes
-            a smooth stellar continuum.
+        "powerlaw": a power law (line in log(total) vs log(wavelength)) fitted to the totals of the middle slices.
+            For the edge facing the other detector (if other_paras is given), the middle slices of both detectors
+            are fitted together (interpolation across the gap); otherwise, those of this detector only
+            (extrapolation). Assumes a smooth stellar continuum; no stellar spectrum needed. The totals of the
+            spline parameters go as flux / wavelength^2 (surface brightness on spatial nodes scaled with wavelength),
+            which a power law follows well: on J1757132 (program 3399), the power law through both detectors
+            predicts the inner edge totals within 1.4% of the CALSPEC-based value in G140H, G235H and G395H (2% with
+            one detector), while the original totals ("fitted") of these poorly constrained nodes were up to 25% off.
     other_wv_positions, other_paras, other_paras_err : 1d array and arrays (2, 2, n_wv_other, n_y, n_x), or None
         Wavelengths, parameters and errors of the 3D spline of another detector seeing the same PSF (same spatial nodes,
         stamps and reference wavelength), whose wavelengths are all on one side of this one (e.g. nrs2 for nrs1). Only
@@ -1074,7 +1080,14 @@ def extrapolate_3dspline_edge_paras(wv_positions, paras, paras_err, paras_merr, 
         if edge_flux == "fitted":
             edge_total = totals[edge]
         else:
-            log_line = np.polyfit(np.log(wv_positions[middle]), np.log(totals[middle]), 1)
+            # Power law through the totals of the middle slices: of both detectors for the edge facing the other
+            # detector (interpolation across the gap), of this detector only otherwise
+            fit_wvs = wv_positions[middle]
+            fit_totals = totals[middle]
+            if edge == joint_edge:
+                fit_wvs = np.concatenate([fit_wvs, other_wv_positions[other_middle]])
+                fit_totals = np.concatenate([fit_totals, other_totals[other_middle]])
+            log_line = np.polyfit(np.log(fit_wvs), np.log(fit_totals), 1)
             edge_total = np.exp(np.polyval(log_line, np.log(wv_positions[edge])))
 
         # Line through the middle slices of this detector

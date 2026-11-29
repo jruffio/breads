@@ -1984,7 +1984,8 @@ def extrapolate_3dspline_edges(spline3d_filename, edges=("inner",), suffix="_ext
         Added to the name of the star subtraction file for the copy (default "_extrapolated").
     edge_flux : str
         Total flux of a new edge node: "fitted" (default, that of the original node) or "powerlaw" (power law fitted
-        to the totals of the middle nodes). See extrapolate_3dspline_edge_paras.
+        to the totals of the middle nodes; of both detectors for the inner edge if other_detector_spline3d is given,
+        recommended for NIRSpec). See extrapolate_3dspline_edge_paras.
     other_detector_spline3d : str or None
         Star subtraction 3D spline file of the other detector (e.g. the nrs2 file when processing nrs1). Both detectors see the same PSF, so the edge node facing the other detector (inner edge for NIRSpec) is then
         interpolated through the middle nodes of both detectors instead of extrapolated from this detector only. Only
