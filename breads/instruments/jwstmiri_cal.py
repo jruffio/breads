@@ -1035,6 +1035,27 @@ class JWSTMiri_cal(JWST_IFUs):
             regwvs_dataobj.noise[trace_id] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
                                                        self.noise[trace_id, wvs_finite[0]], left=np.nan, right=np.nan)
 
+        # A MIRI "trace" is a detector column. Because slice edges are curved, a column can contain several disjoint
+        # pieces of the same slice (top and bottom of a bowed edge) or of different slices (which can be several
+        # arcsec apart on the sky). np.interp would then linearly bridge the gap between two pieces, producing samples
+        # flagged as valid with interpolated flux and sky coordinates that do not correspond to any pixel.
+        # Flag as bad every sample whose two bracketing pixels are not on consecutive detector rows.
+        regwvs_dataobj.bad_pixels[trace_id][self._get_regwvs_gap_mask(wv_sampling, wvs_finite[0], trace_id)] = 0
+
+    def _get_regwvs_gap_mask(self, wv_sampling, rows, trace_id):
+        """Return a boolean mask over wv_sampling, True where the two pixels bracketing a sample in wavelength are not
+        on consecutive rows of the detector column (i.e. the sample would interpolate across a gap between slices)."""
+        wvs = self.wavelengths[trace_id, rows]
+        if wvs.size < 2:
+            return np.zeros(np.size(wv_sampling), dtype=bool)
+        order = np.argsort(wvs)
+        wvs, rows = wvs[order], np.asarray(rows)[order]
+        ind = np.searchsorted(wvs, wv_sampling)
+        inside = (ind > 0) & (ind < wvs.size)
+        ind = np.clip(ind, 1, wvs.size - 1)
+        exact = wvs[ind] == wv_sampling
+        return inside & ~exact & (np.abs(rows[ind] - rows[ind - 1]) > 1)
+
     def _save_interpdata_regwvs(self, save_utils, regwvs_dataobj):
         """ Save the interpolation data in a fits file.
 
