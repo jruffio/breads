@@ -1717,8 +1717,9 @@ def compute_normalized_stellar_spectrum(cal_files, utils_dir, combined_contnorm_
 
             if suffix is not None:
                 dataobj.default_filenames["compute_starspectrum_contnorm"] = dataobj.default_filenames["compute_starspectrum_contnorm"].replace(".fits","_"+suffix+".fits")
-                dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starspectrum_contnorm"].replace(".fits","_"+suffix+".fits")
                 dataobj.default_filenames["compute_starsubtraction"] = dataobj.default_filenames["compute_starsubtraction"].replace(".fits","_"+suffix+".fits")
+                # the bad pixels are cached in (and reloaded from) the star subtraction file
+                dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starsubtraction"]
 
             if coords_filename_filter is not None and centroid_per_frame and coords_filename is None:
                 _coords_filename = glob(os.path.join(utils_dir,os.path.basename(dataobj.filename).replace(".fits", coords_filename_filter)))[0]
@@ -2287,10 +2288,10 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
             if contnorm_suffix is not None:
                 dataobj.default_filenames["compute_starspectrum_contnorm"] = dataobj.default_filenames[
                     "compute_starspectrum_contnorm"].replace(".fits", "_" + contnorm_suffix + ".fits")
-                dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames[
-                    "compute_starspectrum_contnorm"].replace(".fits", "_" + contnorm_suffix + ".fits")
                 dataobj.default_filenames["compute_starsubtraction"] = dataobj.default_filenames[
                     "compute_starsubtraction"].replace(".fits", "_" + contnorm_suffix + ".fits")
+                # the bad pixels are cached in (and reloaded from) the star subtraction file
+                dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starsubtraction"]
 
             # Define a series of processing tasks to be performed on each input file.
             # coords_filename = glob(fitpsf_filename.replace(".fits","_poly_centroid*.txt"))[0]
@@ -2485,10 +2486,10 @@ def cube_extraction_miri(cal_files, channel, sub_band, utils_dir, out_dir, combi
             if contnorm_suffix is not None:
                 dataobj.default_filenames["compute_starspectrum_contnorm"] = dataobj.default_filenames[
                     "compute_starspectrum_contnorm"].replace(".fits", "_" + contnorm_suffix + ".fits")
-                dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames[
-                    "compute_starspectrum_contnorm"].replace(".fits", "_" + contnorm_suffix + ".fits")
                 dataobj.default_filenames["compute_starsubtraction"] = dataobj.default_filenames[
                     "compute_starsubtraction"].replace(".fits", "_" + contnorm_suffix + ".fits")
+                # the bad pixels are cached in (and reloaded from) the star subtraction file
+                dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starsubtraction"]
 
             # Define a series of processing tasks to be performed on each input file.
             # coords_filename = glob(fitpsf_filename.replace(".fits","_poly_centroid*.txt"))[0]
@@ -2893,8 +2894,9 @@ def compute_breads_flatfield(cal_files, utils_dir,combined_contnorm_spec_filenam
 
             if contnorm_suffix is not None:
                 dataobj.default_filenames["compute_starspectrum_contnorm"] = dataobj.default_filenames["compute_starspectrum_contnorm"].replace(".fits", "_" + contnorm_suffix + ".fits")
-                dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starspectrum_contnorm"].replace(".fits", "_" + contnorm_suffix + ".fits")
                 dataobj.default_filenames["compute_starsubtraction"] = dataobj.default_filenames["compute_starsubtraction"].replace(".fits", "_" + contnorm_suffix + ".fits")
+                # the bad pixels are cached in (and reloaded from) the star subtraction file
+                dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starsubtraction"]
 
             hdulist = fits.open(dataobj.default_filenames["compute_starspectrum_contnorm"])
             spline_paras0 = hdulist['SPLINE_PARAS0'].data
@@ -3025,7 +3027,9 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
                     use_stpsf=False, use_breadspsf=True,
                     ifucoords=False,
                      scale_noise=True,
-                     flatfield = None,subtract_map=None):
+                     flatfield = None,subtract_map=None, threshold_badpix=10):
+    # threshold_badpix: outlier threshold of the bad pixel identification (compute_advanced_badpix, cached in the
+    # star subtraction file of each cal file; move that file aside to recompute it with another threshold).
 
     if not os.path.exists(utils_dir):
         os.makedirs(utils_dir)
@@ -3083,8 +3087,9 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
 
         if contnorm_suffix is not None:
             dataobj.default_filenames["compute_starspectrum_contnorm"] = dataobj.default_filenames["compute_starspectrum_contnorm"].replace(".fits", "_" + contnorm_suffix + ".fits")
-            dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starspectrum_contnorm"].replace(".fits", "_" + contnorm_suffix + ".fits")
             dataobj.default_filenames["compute_starsubtraction"] = dataobj.default_filenames["compute_starsubtraction"].replace(".fits", "_" + contnorm_suffix + ".fits")
+            # the bad pixels are cached in (and reloaded from) the star subtraction file
+            dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starsubtraction"]
 
         hdulist = fits.open(dataobj.default_filenames["compute_starspectrum_contnorm"])
         spline_paras0 = hdulist['SPLINE_PARAS0'].data
@@ -3111,11 +3116,11 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
                             ]
 
         if with_3dspline_prior:
-            _task = ["compute_advanced_badpix", {"threshold_badpix": 10, "mppool": mppool,
+            _task = ["compute_advanced_badpix", {"threshold_badpix": threshold_badpix, "mppool": mppool,
                                                  "combined_contnorm_filename": combined_contnorm_spec_filename,
                                                  "load_starspectrum_contnorm": None}]
         else:
-            _task = ["compute_advanced_badpix", {"threshold_badpix": 10, "mppool": mppool,
+            _task = ["compute_advanced_badpix", {"threshold_badpix": threshold_badpix, "mppool": mppool,
                                                  "combined_contnorm_filename": combined_contnorm_spec_filename,
                                                  "load_starspectrum_contnorm": dataobj.default_filenames["compute_starspectrum_contnorm"]}]
         preproc_task_list.append(_task)
@@ -3716,8 +3721,9 @@ def compute_snr_grid_miri(cal_files, channel, utils_dir, out_dir,
 
         if contnorm_suffix is not None:
             dataobj.default_filenames["compute_starspectrum_contnorm"] = dataobj.default_filenames["compute_starspectrum_contnorm"].replace(".fits", "_" + contnorm_suffix + ".fits")
-            dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starspectrum_contnorm"].replace(".fits", "_" + contnorm_suffix + ".fits")
             dataobj.default_filenames["compute_starsubtraction"] = dataobj.default_filenames["compute_starsubtraction"].replace(".fits", "_" + contnorm_suffix + ".fits")
+            # the bad pixels are cached in (and reloaded from) the star subtraction file
+            dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starsubtraction"]
 
         hdulist = fits.open(dataobj.default_filenames["compute_starspectrum_contnorm"])
         spline_paras0 = hdulist['SPLINE_PARAS0'].data
@@ -4777,10 +4783,10 @@ def compute_normalized_stellar_spectrum_miri(cal_files, channel, utils_dir, comb
             if suffix is not None:
                 dataobj.default_filenames["compute_starspectrum_contnorm"] = dataobj.default_filenames[
                     "compute_starspectrum_contnorm"].replace(".fits", "_" + suffix + ".fits")
-                dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames[
-                    "compute_starspectrum_contnorm"].replace(".fits", "_" + suffix + ".fits")
                 dataobj.default_filenames["compute_starsubtraction"] = dataobj.default_filenames[
                     "compute_starsubtraction"].replace(".fits", "_" + suffix + ".fits")
+                # the bad pixels are cached in (and reloaded from) the star subtraction file
+                dataobj.default_filenames["compute_advanced_badpix"] = dataobj.default_filenames["compute_starsubtraction"]
 
             if coords_filename_filter is not None:
                 coords_filename = glob(os.path.join(utils_dir, os.path.basename(dataobj.filename).replace(".fits",
