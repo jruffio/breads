@@ -1398,7 +1398,16 @@ def _arraytonumpy(shared_array, shape=None, dtype=None):
 
 
 
-def plot_3dspline_residuals(combdataobj, overwrite = False):
+def plot_3dspline_residuals(combdataobj, overwrite = False, file_indices=None):
+    """
+    Save one figure per IFU slice and per file with the data, the 3D spline star model and the residuals (as a
+    function of the IFU coordinates), to check the 3D spline fit. Figures are saved in
+    <utils_dir>/<3D spline star subtraction file name>/file_<l>/slice_<slice_id>.png.
+
+    file_indices : list of int or None
+        Indices of the files of combdataobj to plot (e.g. [0, 17, 35]). If None, all the files (can be slow for long
+        sequences).
+    """
     contnorm_spline3d_filename = combdataobj.default_filenames["compute_starspectrum_contnorm_3dspline"]
     # print(contnorm_spline3d_filename)
     starsub_spline3d_filename = combdataobj.default_filenames["compute_starsubtraction_3dspline"]
@@ -1432,7 +1441,9 @@ def plot_3dspline_residuals(combdataobj, overwrite = False):
     wv_nodes = hdulist['wv_nodes'].data
     hdulist.close()
 
-    for l in range(n_files):  # n_files
+    if file_indices is None:
+        file_indices = range(n_files)
+    for l in file_indices:
         for slice_id in _unique_ids:
             # if slice_id < 7 or slice_id >= 11:
             #     continue
