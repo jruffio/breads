@@ -2222,16 +2222,23 @@ class JWST_IFUs(ABC):
         regwvs_tmpobj = SimpleNamespace()
 
         # once again a function to manage the difference between NIRSpec and MIRI (see redefinition in jwstmiri_cal.py)
-        Ntraces, Nwv = self._get_interpdata_shapes(wv_sampling)
-        self._init_regwvs_obj(regwvs_tmpobj, Ntraces, Nwv)
+        Nrows, Nwv = self._get_interpdata_shapes(wv_sampling)
+        self._init_regwvs_obj(regwvs_tmpobj, Nrows, Nwv)
 
-        for trace_id in range(Ntraces):
-            wvs_finite, where_finite = self._get_where_finite(trace_id)
+        for row in range(Nrows):
+            wvs_finite, where_finite = self._get_where_finite(row)
             if np.size(wvs_finite[0]) == 0 or np.size(where_finite[0]) == 0:
                 continue
 
             # interpolates everything row by row. Different behavior between NIRSpec and MIRI
-            self._interpdata_regwvs_trace(regwvs_tmpobj, wv_sampling, wvs_finite, where_finite, trace_id)
+            self._interpdata_regwvs_trace(regwvs_tmpobj, wv_sampling, wvs_finite, where_finite, row)
+
+        # Trace id of each interpolated pixel (the trace_id_map of the detector pixels does not apply to the
+        # interpolated data, whose second axis is the regular wavelength grid)
+        if self.trace_id_map is not None and np.shape(self.trace_id_map) == np.shape(self.wavelengths):
+            regwvs_tmpobj.trace_id_map = regwvs_trace_id_map(self.trace_id_map, self.wavelengths, wv_sampling)
+        else:
+            regwvs_tmpobj.trace_id_map = None
 
         where_bad = np.where(regwvs_tmpobj.bad_pixels != 1.0)
         regwvs_tmpobj.data[where_bad] = np.nan
@@ -2251,56 +2258,58 @@ class JWST_IFUs(ABC):
         self.noise = regwvs_tmpobj.noise
         self.bad_pixels = regwvs_tmpobj.bad_pixels
         self.area2d = regwvs_tmpobj.area2d
+        self.trace_id_map = regwvs_tmpobj.trace_id_map
 
         return regwvs_tmpobj
 
     def _get_interpdata_shapes(self, wv_sampling):
-        """ Get the shape of the interpolated data"""
-        Ntraces, Nwv = self.data.shape[0], np.size(wv_sampling)
-        return Ntraces, Nwv
+        """ Get the shape of the interpolated data: number of detector rows, number of regular wavelengths"""
+        Nrows, Nwv = self.data.shape[0], np.size(wv_sampling)
+        return Nrows, Nwv
 
-    def _get_where_finite(self, trace_id):
-        """ Get the mask for the traces"""
-        wvs_finite = np.where(np.isfinite(self.wavelengths[trace_id, :]))
-        where_finite = np.where(np.isfinite(self.bad_pixels[trace_id, :]))
+    def _get_where_finite(self, row):
+        """ Get the finite wavelengths and good pixels of a detector row"""
+        wvs_finite = np.where(np.isfinite(self.wavelengths[row, :]))
+        where_finite = np.where(np.isfinite(self.bad_pixels[row, :]))
         return wvs_finite, where_finite
 
-    def _interpdata_regwvs_trace(self, regwvs_dataobj, wv_sampling, wvs_finite, where_finite, trace_id):
+    def _interpdata_regwvs_trace(self, regwvs_dataobj, wv_sampling, wvs_finite, where_finite, row):
+        """ Interpolate one detector row onto the regular wavelength grid"""
 
         if np.size(wvs_finite[0]) > 0:
-            regwvs_dataobj.x[trace_id, :] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
-                                                          self.x[trace_id, wvs_finite[0]], left=np.nan, right=np.nan)
-            regwvs_dataobj.y[trace_id, :] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
-                                                           self.y[trace_id, wvs_finite[0]], left=np.nan, right=np.nan)
-            regwvs_dataobj.wavelengths[trace_id, :] = wv_sampling
-            regwvs_dataobj.area2d[trace_id, :] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
-                                                    self.area2d[trace_id, wvs_finite[0]], left=np.nan, right=np.nan)
-            badpix_mask = np.isfinite(self.bad_pixels[trace_id, :]).astype(float)
-            regwvs_dataobj.bad_pixels[trace_id, :] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
+            regwvs_dataobj.x[row, :] = np.interp(wv_sampling, self.wavelengths[row, wvs_finite[0]],
+                                                          self.x[row, wvs_finite[0]], left=np.nan, right=np.nan)
+            regwvs_dataobj.y[row, :] = np.interp(wv_sampling, self.wavelengths[row, wvs_finite[0]],
+                                                           self.y[row, wvs_finite[0]], left=np.nan, right=np.nan)
+            regwvs_dataobj.wavelengths[row, :] = wv_sampling
+            regwvs_dataobj.area2d[row, :] = np.interp(wv_sampling, self.wavelengths[row, wvs_finite[0]],
+                                                    self.area2d[row, wvs_finite[0]], left=np.nan, right=np.nan)
+            badpix_mask = np.isfinite(self.bad_pixels[row, :]).astype(float)
+            regwvs_dataobj.bad_pixels[row, :] = np.interp(wv_sampling, self.wavelengths[row, wvs_finite[0]],
                                                         badpix_mask[wvs_finite], left=0, right=0)
 
             # following little section written by chatgpt to find the left and right wavelengths in the original data
-            v_left, v_right = find_closest_leftnright_elements(self.wavelengths[trace_id, wvs_finite[0]], wv_sampling)
+            v_left, v_right = find_closest_leftnright_elements(self.wavelengths[row, wvs_finite[0]], wv_sampling)
 
-            regwvs_dataobj.leftnright_wavelengths[0, trace_id, :] = v_left
-            regwvs_dataobj.leftnright_wavelengths[1, trace_id, :] = v_right
+            regwvs_dataobj.leftnright_wavelengths[0, row, :] = v_left
+            regwvs_dataobj.leftnright_wavelengths[1, row, :] = v_right
 
         if np.size(where_finite[0]) > 0:
-            regwvs_dataobj.data[trace_id, :] = np.interp(wv_sampling, self.wavelengths[trace_id, where_finite[0]],
-                                                  self.data[trace_id, where_finite[0]], left=np.nan, right=np.nan)
-            regwvs_dataobj.noise[trace_id, :] = np.interp(wv_sampling, self.wavelengths[trace_id, where_finite[0]],
-                                                   self.noise[trace_id, where_finite[0]], left=np.nan, right=np.nan)
+            regwvs_dataobj.data[row, :] = np.interp(wv_sampling, self.wavelengths[row, where_finite[0]],
+                                                  self.data[row, where_finite[0]], left=np.nan, right=np.nan)
+            regwvs_dataobj.noise[row, :] = np.interp(wv_sampling, self.wavelengths[row, where_finite[0]],
+                                                   self.noise[row, where_finite[0]], left=np.nan, right=np.nan)
 
-    def _init_regwvs_obj(self, regwvs_dataobj, Ntraces, Nwv):
+    def _init_regwvs_obj(self, regwvs_dataobj, Nrows, Nwv):
         """ Initialize the arrays for the interpolation on a regular wavelength grid"""
-        regwvs_dataobj.x = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.y = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.wavelengths = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.leftnright_wavelengths = np.full((2, Ntraces, Nwv), np.nan)
-        regwvs_dataobj.data = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.noise = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.bad_pixels = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.area2d = np.full((Ntraces, Nwv), np.nan)
+        regwvs_dataobj.x = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.y = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.wavelengths = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.leftnright_wavelengths = np.full((2, Nrows, Nwv), np.nan)
+        regwvs_dataobj.data = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.noise = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.bad_pixels = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.area2d = np.full((Nrows, Nwv), np.nan)
 
 
     def _save_interpdata_regwvs(self, save_utils, regwvs_dataobj):
@@ -2316,7 +2325,8 @@ class JWST_IFUs(ABC):
           6  INTERP_BADPIX    1 ImageHDU         8   (2197, 2048)   float64
           7  INTERP_AREA2D    1 ImageHDU         8   (2197, 2048)   float64
           8  INTERP_LEFTNRIGHT    1 ImageHDU         9   (2197, 2048, 2)   float64
-          9  BREADS        1 ImageHDU        21   ()
+          9  INTERP_TRACE_ID    1 ImageHDU     8   (2197, 2048)   float64 (only if the trace id map is defined)
+         10  BREADS        1 ImageHDU        21   ()
         """
         if isinstance(save_utils, str):
             out_filename = save_utils
@@ -2335,6 +2345,8 @@ class JWST_IFUs(ABC):
         hdulist.append(pyfits.ImageHDU(data=regwvs_dataobj.bad_pixels, name='INTERP_BADPIX'))
         hdulist.append(pyfits.ImageHDU(data=regwvs_dataobj.area2d, name='INTERP_AREA2D'))
         hdulist.append(pyfits.ImageHDU(data=regwvs_dataobj.leftnright_wavelengths, name='INTERP_LEFTNRIGHT'))
+        if getattr(regwvs_dataobj, "trace_id_map", None) is not None:
+            hdulist.append(pyfits.ImageHDU(data=regwvs_dataobj.trace_id_map, name='INTERP_TRACE_ID'))
         hdulist.append(pyfits.ImageHDU(header=self.breads_header,name="BREADS"))
         hdulist.writeto(out_filename, overwrite=True)
         hdulist.close()
@@ -2362,6 +2374,12 @@ class JWST_IFUs(ABC):
             return None
 
         with pyfits.open(load_filename) as hdulist:
+            if self.trace_id_map is not None and 'INTERP_TRACE_ID' not in hdulist:
+                # file made before the trace id map was interpolated too: recompute it
+                print(f"{load_filename} has no INTERP_TRACE_ID: recomputing the interpolation.")
+                return None
+            if 'INTERP_TRACE_ID' in hdulist:
+                self.trace_id_map = hdulist['INTERP_TRACE_ID'].data
             self.data = hdulist['INTERP_DATA'].data
             self.noise = hdulist['INTERP_ERR'].data
             self.x  = hdulist['INTERP_X'].data
@@ -2787,6 +2805,38 @@ class JWST_IFUs(ABC):
         return obj
 
 #### Functions
+def regwvs_trace_id_map(trace_id_map, detector_wavelengths, wv_sampling):
+    """
+    Trace id of each pixel of data interpolated on a regular wavelength grid (compute_interpdata_regwvs interpolates
+    each detector row in wavelength), from the trace id map and the wavelengths of the detector pixels.
+
+    For each detector row and each trace present in that row, the regular wavelengths within the wavelength range of
+    that trace's pixels in the row get its trace id. No assumption is made that a row holds a single trace: where the
+    wavelength ranges of two traces of the same row overlap, the trace is ambiguous and the pixel gets NaN (as do the
+    pixels outside all traces, as in the trace id map of the detector).
+
+    Returns
+    -------
+    regwvs_trace_ids : 2d array (n_rows, n_wavelengths), NaN where undefined
+    """
+    n_rows = trace_id_map.shape[0]
+    regwvs_trace_ids = np.full((n_rows, np.size(wv_sampling)), np.nan)
+    for row in range(n_rows):
+        row_ids = trace_id_map[row]
+        row_wvs = detector_wavelengths[row]
+        valid = np.isfinite(row_ids) & np.isfinite(row_wvs)
+        if not np.any(valid):
+            continue
+        n_assigned = np.zeros(np.size(wv_sampling), dtype=int)
+        for trace_id in np.unique(row_ids[valid]):
+            in_trace = valid & (row_ids == trace_id)
+            covered = (wv_sampling >= np.min(row_wvs[in_trace])) & (wv_sampling <= np.max(row_wvs[in_trace]))
+            regwvs_trace_ids[row, covered] = trace_id
+            n_assigned[covered] += 1
+        regwvs_trace_ids[row, n_assigned > 1] = np.nan  # several traces of this row cover these wavelengths
+    return regwvs_trace_ids
+
+
 def _get_wpsf_task(paras):
     """ Run WebbPSF for a single wavelength. Utility function for compute_webbpsf_model.
 

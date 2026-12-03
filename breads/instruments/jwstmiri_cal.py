@@ -954,95 +954,95 @@ class JWSTMiri_cal(JWST_IFUs):
 
         return subtracted_im, star_model, spline_paras0, wv_nodes
 
-    def _init_regwvs_obj(self, regwvs_dataobj, Ntraces, Nwv):
+    def _init_regwvs_obj(self, regwvs_dataobj, Nrows, Nwv):
         """Hook for MIRI, initialize the interpolated calibrated data over regular wavelength grid object."""
-        regwvs_dataobj.x = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.y = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.wavelengths = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.leftnright_wavelengths = np.full((2, Ntraces, Nwv), np.nan)
-        regwvs_dataobj.data = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.noise = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.bad_pixels = np.full((Ntraces, Nwv), np.nan)
-        regwvs_dataobj.area2d = np.full((Ntraces, Nwv), np.nan)
+        regwvs_dataobj.x = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.y = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.wavelengths = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.leftnright_wavelengths = np.full((2, Nrows, Nwv), np.nan)
+        regwvs_dataobj.data = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.noise = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.bad_pixels = np.full((Nrows, Nwv), np.nan)
+        regwvs_dataobj.area2d = np.full((Nrows, Nwv), np.nan)
 
     def _get_interpdata_shapes(self, wv_sampling):
         """Hook for MIRI, return the number of spectral traces and the number of wavelength bins for the interpolated data."""
-        Ntraces, Nwv = self.data.shape[0], np.size(wv_sampling)
-        return Ntraces, Nwv
+        Nrows, Nwv = self.data.shape[0], np.size(wv_sampling)
+        return Nrows, Nwv
 
-    def _get_where_finite(self, trace_id):
+    def _get_where_finite(self, row):
         """Hook for MIRI, return the index of the spectral trace where the data are not NaN."""
-        wvs_finite = np.where(np.isfinite(self.wavelengths[trace_id, :]))
-        where_finite = np.where(np.isfinite(self.bad_pixels[trace_id, :]))
+        wvs_finite = np.where(np.isfinite(self.wavelengths[row, :]))
+        where_finite = np.where(np.isfinite(self.bad_pixels[row, :]))
         return wvs_finite, where_finite
 
-    def _interpdata_regwvs_trace(self, regwvs_dataobj, wv_sampling, wvs_finite, where_finite, trace_id):
+    def _interpdata_regwvs_trace(self, regwvs_dataobj, wv_sampling, wvs_finite, where_finite, row):
         """Hook for MIRI, method to interpolate the data over regular wavelength grid."""
         if self.combined_channel == '34':
             print("Flipping the wavelength axis for channel 34")
-            regwvs_dataobj.x[trace_id] = np.interp(wv_sampling,
-                                                              np.flip(self.wavelengths[trace_id, wvs_finite[0]]),
-                                                              np.flip(self.x[trace_id, wvs_finite[0]]),
+            regwvs_dataobj.x[row] = np.interp(wv_sampling,
+                                                              np.flip(self.wavelengths[row, wvs_finite[0]]),
+                                                              np.flip(self.x[row, wvs_finite[0]]),
                                                               left=np.nan,
                                                               right=np.nan)
-            regwvs_dataobj.y[trace_id] = np.interp(wv_sampling,
-                                                               np.flip(self.wavelengths[trace_id, wvs_finite[0]]),
-                                                               np.flip(self.y[trace_id, wvs_finite[0]]),
+            regwvs_dataobj.y[row] = np.interp(wv_sampling,
+                                                               np.flip(self.wavelengths[row, wvs_finite[0]]),
+                                                               np.flip(self.y[row, wvs_finite[0]]),
                                                                left=np.nan,
                                                                right=np.nan)
 
-            regwvs_dataobj.wavelengths[trace_id] = wv_sampling
-            regwvs_dataobj.area2d[trace_id] = np.interp(wv_sampling, np.flip(self.wavelengths[trace_id, wvs_finite[0]]),
-                                                               np.flip(self.area2d[trace_id, wvs_finite[0]]),
+            regwvs_dataobj.wavelengths[row] = wv_sampling
+            regwvs_dataobj.area2d[row] = np.interp(wv_sampling, np.flip(self.wavelengths[row, wvs_finite[0]]),
+                                                               np.flip(self.area2d[row, wvs_finite[0]]),
                                                                left=np.nan,
                                                                right=np.nan)
-            badpix_mask = np.isfinite(np.flip(self.bad_pixels[trace_id])).astype(float)
-            regwvs_dataobj.bad_pixels[trace_id] = np.interp(wv_sampling,
-                                                            np.flip(self.wavelengths[trace_id, wvs_finite[0]]),
+            badpix_mask = np.isfinite(np.flip(self.bad_pixels[row])).astype(float)
+            regwvs_dataobj.bad_pixels[row] = np.interp(wv_sampling,
+                                                            np.flip(self.wavelengths[row, wvs_finite[0]]),
                                                             np.flip(badpix_mask[wvs_finite]), left=0, right=0)
 
             # following little section written by chatgpt to find the left and right wavelengths in the original data
-            v_left, v_right = find_closest_leftnright_elements(np.flip(self.wavelengths[trace_id, wvs_finite[0]]),
+            v_left, v_right = find_closest_leftnright_elements(np.flip(self.wavelengths[row, wvs_finite[0]]),
                                                                wv_sampling)
 
-            regwvs_dataobj.leftnright_wavelengths[0, trace_id] = v_left
-            regwvs_dataobj.leftnright_wavelengths[1, trace_id] = v_right
+            regwvs_dataobj.leftnright_wavelengths[0, row] = v_left
+            regwvs_dataobj.leftnright_wavelengths[1, row] = v_right
 
-            where_finite = np.where(np.isfinite(np.flip(self.bad_pixels[trace_id])))
+            where_finite = np.where(np.isfinite(np.flip(self.bad_pixels[row])))
 
-            regwvs_dataobj.data[trace_id] = np.interp(wv_sampling, np.flip(self.wavelengths[trace_id, wvs_finite[0]]),
-                                                      np.flip(self.data[trace_id, wvs_finite[0]]), left=np.nan, right=np.nan)
-            regwvs_dataobj.noise[trace_id] = np.interp(wv_sampling, np.flip(self.wavelengths[trace_id, wvs_finite[0]]),
-                                                       np.flip(self.noise[trace_id, wvs_finite[0]]), left=np.nan,
+            regwvs_dataobj.data[row] = np.interp(wv_sampling, np.flip(self.wavelengths[row, wvs_finite[0]]),
+                                                      np.flip(self.data[row, wvs_finite[0]]), left=np.nan, right=np.nan)
+            regwvs_dataobj.noise[row] = np.interp(wv_sampling, np.flip(self.wavelengths[row, wvs_finite[0]]),
+                                                       np.flip(self.noise[row, wvs_finite[0]]), left=np.nan,
                                                        right=np.nan)
 
         else:
-            regwvs_dataobj.x[trace_id] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
-                                                              self.x[trace_id, wvs_finite[0]], left=np.nan,
+            regwvs_dataobj.x[row] = np.interp(wv_sampling, self.wavelengths[row, wvs_finite[0]],
+                                                              self.x[row, wvs_finite[0]], left=np.nan,
                                                               right=np.nan)
-            regwvs_dataobj.y[trace_id] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
-                                                               self.y[trace_id, wvs_finite[0]], left=np.nan,
+            regwvs_dataobj.y[row] = np.interp(wv_sampling, self.wavelengths[row, wvs_finite[0]],
+                                                               self.y[row, wvs_finite[0]], left=np.nan,
                                                                right=np.nan)
 
-            regwvs_dataobj.wavelengths[trace_id] = wv_sampling
-            regwvs_dataobj.area2d[trace_id] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
-                                                        self.area2d[trace_id, wvs_finite[0]], left=np.nan, right=np.nan)
-            badpix_mask = np.isfinite(self.bad_pixels[trace_id]).astype(float)
-            regwvs_dataobj.bad_pixels[trace_id] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
+            regwvs_dataobj.wavelengths[row] = wv_sampling
+            regwvs_dataobj.area2d[row] = np.interp(wv_sampling, self.wavelengths[row, wvs_finite[0]],
+                                                        self.area2d[row, wvs_finite[0]], left=np.nan, right=np.nan)
+            badpix_mask = np.isfinite(self.bad_pixels[row]).astype(float)
+            regwvs_dataobj.bad_pixels[row] = np.interp(wv_sampling, self.wavelengths[row, wvs_finite[0]],
                                                             badpix_mask[wvs_finite], left=0, right=0)
 
             # following little section written by chatgpt to find the left and right wavelengths in the original data
-            v_left, v_right = find_closest_leftnright_elements(self.wavelengths[trace_id, wvs_finite[0]], wv_sampling)
+            v_left, v_right = find_closest_leftnright_elements(self.wavelengths[row, wvs_finite[0]], wv_sampling)
 
-            regwvs_dataobj.leftnright_wavelengths[0, trace_id] = v_left
-            regwvs_dataobj.leftnright_wavelengths[1, trace_id] = v_right
+            regwvs_dataobj.leftnright_wavelengths[0, row] = v_left
+            regwvs_dataobj.leftnright_wavelengths[1, row] = v_right
 
-            where_finite = np.where(np.isfinite(self.bad_pixels[trace_id]))
+            where_finite = np.where(np.isfinite(self.bad_pixels[row]))
 
-            regwvs_dataobj.data[trace_id] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
-                                                      self.data[trace_id, wvs_finite[0]], left=np.nan, right=np.nan)
-            regwvs_dataobj.noise[trace_id] = np.interp(wv_sampling, self.wavelengths[trace_id, wvs_finite[0]],
-                                                       self.noise[trace_id, wvs_finite[0]], left=np.nan, right=np.nan)
+            regwvs_dataobj.data[row] = np.interp(wv_sampling, self.wavelengths[row, wvs_finite[0]],
+                                                      self.data[row, wvs_finite[0]], left=np.nan, right=np.nan)
+            regwvs_dataobj.noise[row] = np.interp(wv_sampling, self.wavelengths[row, wvs_finite[0]],
+                                                       self.noise[row, wvs_finite[0]], left=np.nan, right=np.nan)
 
     def _save_interpdata_regwvs(self, save_utils, regwvs_dataobj):
         """ Save the interpolation data in a fits file.

@@ -112,5 +112,7 @@ class JWSTNirspec_multiple_cals(JWSTNirspec_cal):
         self.y = np.concatenate([copy(dataobj.y) for dataobj in dataobj_list], axis=0)
         self.area2d = np.concatenate([copy(dataobj.area2d) for dataobj in dataobj_list], axis=0)
         N_traces = np.size(np.unique(dataobj_list[0].trace_id_map[np.where(np.isfinite(dataobj_list[0].trace_id_map))]))
+        # the trace ids continue from one file to the next: the trace of a file is trace_id_map modulo N_traces
+        self.N_traces = N_traces
         self.trace_id_map = np.concatenate([dataobj.trace_id_map+dataobj_id*N_traces for dataobj_id, dataobj in enumerate(dataobj_list)], axis=0)
 
