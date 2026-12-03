@@ -1666,9 +1666,13 @@ class JWST_IFUs(ABC):
             reg_std_map_init = None
         elif prior3d == "radial":
             wv_ref = self.breads_header["WV_REF"]
+            # The prior is on the spline parameters: with spline3d.flux_wv_power != 0, they are in units of
+            # flux * (wv / WV_REF)**flux_wv_power (see fit_3dspline), so the data and noise are scaled the same way.
+            flux_scaling = spline3d.flux_scaling(self.wavelengths, wv_ref)
             reg_mean_map_init, reg_std_map_init, prior_info = radial_prior_3dspline(
                 spline3d, _ifux * wv_ref / self.wavelengths, _ifuy * wv_ref / self.wavelengths, self.wavelengths,
-                self.data, self.noise, self.bad_pixels, **({} if prior3d_kwargs is None else prior3d_kwargs))
+                self.data * flux_scaling, self.noise * flux_scaling, self.bad_pixels,
+                **({} if prior3d_kwargs is None else prior3d_kwargs))
             self.breads_header["3DSPLNFL"] = (prior_info["noise_floor"], "3D spline prior: noise floor")
             if self.verbose:
                 print(f"Radial prior on the 3D spline parameters: noise floor {prior_info['noise_floor']:.3e}, "
@@ -1905,9 +1909,13 @@ class JWST_IFUs(ABC):
             if combined_contnorm_filename is None:
                 raise ValueError("prior3d='contnorm' requires the continuum normalization file (combined_contnorm_filename).")
             if contnorm_noise_floor is None:
-                good = np.isfinite(self.bad_pixels) & np.isfinite(self.data) & np.isfinite(self.noise) & (self.noise > 0)
-                faint = self.data[good] < np.nanpercentile(self.data[good], 100 * faint_fraction)
-                contnorm_noise_floor = float(np.nanmedian(self.noise[good][faint]))
+                # in the units of the spline parameters (flux * (wv / WV_REF)**flux_wv_power, see fit_3dspline)
+                flux_scaling = spline3d.flux_scaling(self.wavelengths, self.breads_header["WV_REF"])
+                scaled_data = self.data * flux_scaling
+                scaled_noise = self.noise * flux_scaling
+                good = np.isfinite(self.bad_pixels) & np.isfinite(scaled_data) & np.isfinite(scaled_noise) & (scaled_noise > 0)
+                faint = scaled_data[good] < np.nanpercentile(scaled_data[good], 100 * faint_fraction)
+                contnorm_noise_floor = float(np.nanmedian(scaled_noise[good][faint]))
             floor = prior_nsigma * contnorm_noise_floor
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)   # all-NaN parameters (not fitted in any stamp)

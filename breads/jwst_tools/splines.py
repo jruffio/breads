@@ -629,6 +629,10 @@ def fit_3dspline(dataobj, spline3d,
     max_cores : int
         Number of processes.
 
+    If spline3d.flux_wv_power is not 0, the spline is fitted to data * (wavelengths / WV_REF)**flux_wv_power (noise
+    scaled the same way; see breads.jwst_tools.spline3d): the parameters (and the priors reg_mean_map, reg_std_map)
+    are in these scaled units, while the returned model, noise and residuals are in the units of the data.
+
     Returns
     -------
     bestfit_model, noise, bad_pixels, residuals, spline3d_paras, spline3d_paras_err, spline3d_merr_paras
@@ -657,6 +661,12 @@ def fit_3dspline(dataobj, spline3d,
     noise_mp = RawArray(mp_float_type, nx * ny)
     noise_np = _arraytonumpy(noise_mp, data_shape, dtype=mp_float_type)
     noise_np[:] = dataobj.noise
+
+    # Optional flux scaling (wavelength / WV_REF)**flux_wv_power of the data and noise (1 by default)
+    flux_scaling = spline3d.flux_scaling(dataobj.wavelengths, wv_ref)
+    if spline3d.flux_wv_power != 0:
+        data_np *= flux_scaling
+        noise_np *= flux_scaling
 
     wvs_mp = RawArray(mp_float_type, nx * ny)
     wvs_np = _arraytonumpy(wvs_mp, data_shape, dtype=mp_float_type)
@@ -739,6 +749,10 @@ def fit_3dspline(dataobj, spline3d,
             tpool.close()
             tpool.join()
 
+    if spline3d.flux_wv_power != 0:
+        # back to the units of the data
+        bestfit_model_np /= flux_scaling
+        noise_np /= flux_scaling
     residuals = dataobj.data - bestfit_model_np
     return bestfit_model_np, noise_np, bp_np, residuals, spline3d_paras_np,spline3d_paras_err_np,spline3d_merr_paras_np
 
@@ -1150,6 +1164,8 @@ def evaluate_3dspline(ifux,ifuy,wvs,spline3d_filename,stellar_features=None,max_
     -------
     model, model_err : arrays with the shape of ifux. NaN outside of the spline nodes.
         Parameters that were not fitted (NaN) are set to 0.
+        If the spline was fitted to flux * (wv / WV_REF)**p (3DSPLFWP = p in the header, see fit_3dspline), the model
+        and its error are divided by that factor, i.e. returned in the units of the data.
     """
     from breads.jwst_tools.spline3d import Spline3D
 
@@ -1255,6 +1271,12 @@ def evaluate_3dspline(ifux,ifuy,wvs,spline3d_filename,stellar_features=None,max_
         finally:
             tpool.close()
             tpool.join()
+
+    if spline3d.flux_wv_power != 0:
+        # the spline was fitted to flux * (wv / WV_REF)**flux_wv_power: back to flux
+        flux_scaling = spline3d.flux_scaling(wvs, wv_ref)
+        bestfit_model_np /= flux_scaling
+        noise_np /= flux_scaling
 
     return bestfit_model_np, noise_np
 

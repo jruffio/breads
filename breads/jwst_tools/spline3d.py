@@ -7,6 +7,13 @@ the same basis ("cardinal", the historical default, "bspline", "bspline_nak" or 
 spatial coordinates are in arcsec, scaled to a reference wavelength (x * WV_REF / wavelength), so that the PSF is
 approximately achromatic in these coordinates.
 
+Optionally (flux_wv_power = p, e.g. 2), the spline is fitted to the flux times (wavelength / WV_REF)**p instead of the
+flux. A PSF that is magnified with wavelength while conserving its total flux has a surface brightness
+S(x, wv) = F(wv) * (WV_REF / wv)**2 * P(x * WV_REF / wv), so S * (wv / WV_REF)**2 = F(wv) * P(u) has the same shape at all
+wavelengths in the scaled coordinates u. The data and noise are multiplied by this factor in fit_3dspline and the
+model is divided by it in evaluate_3dspline (breads.jwst_tools.splines); the parameters are in the scaled units.
+p = 0 (default) is the historical convention (no flux scaling, no header keyword).
+
 The full field of view is not fitted at once: it is split in stamps of size `stamp_size` (arcsec), each fitted
 independently with `N_overlap_nodes` extra nodes on each side. Adjacent stamps overlap, so the parameters of each stamp
 are stored in a separate copy depending on the parity of the stamp indices: the parameter array has shape
@@ -56,7 +63,8 @@ _HDR_COMMENTS = {"3DSPLBAS": "3D spline basis (see breads Spline3D)",
                  "3DSPL_NX": "3D spline number of x nodes",
                  "3DSPL_NY": "3D spline number of y nodes",
                  "3DSPL_DX": "3D spline median x node spacing (arcsec)",
-                 "3DSPL_DY": "3D spline median y node spacing (arcsec)"}
+                 "3DSPL_DY": "3D spline median y node spacing (arcsec)",
+                 "3DSPLFWP": "3D spline fitted to flux * (wv/WV_REF)**3DSPLFWP"}
 
 
 class Spline3D:
@@ -83,10 +91,13 @@ class Spline3D:
     cardinal_pruning : str (optional, default "decorrelation")
         Only used for the cardinal and catmull_rom bases, in prune_modes(): "decorrelation"
         (prune_modes_decorrelation) or "historical" (no sample above 1% of the maximum of the stamp model matrix).
+    flux_wv_power : float (optional, default 0)
+        The spline is fitted to flux * (wavelength / WV_REF)**flux_wv_power (see the module docstring). 0: no scaling.
     """
 
     def __init__(self, wv_nodes, x_nodes, y_nodes, basis="cardinal", degree=3, stamp_size=(0.2, 0.2),
-                 N_overlap_nodes=2, crop_threshold=DEFAULT_BSPLINE_CROP_THRESHOLD, cardinal_pruning=DEFAULT_CARDINAL_PRUNING):
+                 N_overlap_nodes=2, crop_threshold=DEFAULT_BSPLINE_CROP_THRESHOLD, cardinal_pruning=DEFAULT_CARDINAL_PRUNING,
+                 flux_wv_power=0):
         if cardinal_pruning not in CARDINAL_PRUNING_RULES:
             raise ValueError(f"Unknown cardinal_pruning '{cardinal_pruning}'. Use one of {CARDINAL_PRUNING_RULES}.")
         self.cardinal_pruning = cardinal_pruning
@@ -98,6 +109,7 @@ class Spline3D:
         self.degree = int(degree)
         self.stamp_size = (float(stamp_size[0]), float(stamp_size[1]))
         self.N_overlap_nodes = int(N_overlap_nodes)
+        self.flux_wv_power = float(flux_wv_power)
         self._local_axes = {}  # cache of the local Spline1D of the stamps (see _local_axis)
 
     @classmethod
@@ -124,6 +136,15 @@ class Spline3D:
     @property
     def y_nodes(self):
         return self.y.nodes
+
+    def flux_scaling(self, wavelengths, wv_ref):
+        """
+        Factor (wavelengths / wv_ref)**flux_wv_power by which the data are multiplied before the fit (and the model
+        divided after the evaluation). Returns 1 (no scaling) if flux_wv_power is 0.
+        """
+        if self.flux_wv_power == 0:
+            return 1.0
+        return (np.asarray(wavelengths, dtype=float) / wv_ref) ** self.flux_wv_power
 
     @property
     def is_bspline(self):
@@ -436,6 +457,8 @@ class Spline3D:
                  "3DSPL_NY": int(np.size(self.y_nodes)),
                  "3DSPL_DX": float(np.median(np.diff(self.x_nodes))) if np.size(self.x_nodes) > 1 else 0.0,
                  "3DSPL_DY": float(np.median(np.diff(self.y_nodes))) if np.size(self.y_nodes) > 1 else 0.0}
+        if self.flux_wv_power != 0:  # only written when used, so the products of the default are unchanged
+            cards["3DSPLFWP"] = self.flux_wv_power
         return {key: (val, _HDR_COMMENTS[key]) for key, val in cards.items()}
 
     def update_header(self, header):
@@ -456,7 +479,7 @@ class Spline3D:
         """
         Create the Spline3D saved in an opened FITS file (3D spline products or BreadsPSF files): nodes from the
         wv_nodes/x_nodes/y_nodes extensions, the rest from the BREADS header (primary header for BreadsPSFs).
-        Older files without the keywords: cardinal, degree 3, 2 overlapping nodes, historical pruning.
+        Older files without the keywords: cardinal, degree 3, 2 overlapping nodes, historical pruning, no flux scaling.
         """
         header = hdulist["BREADS"].header if "BREADS" in hdulist else hdulist[0].header
         return cls(np.array(hdulist["wv_nodes"].data), np.array(hdulist["x_nodes"].data),
@@ -466,7 +489,8 @@ class Spline3D:
                    stamp_size=(header["3DSPLSSX"], header["3DSPLSSY"]),
                    N_overlap_nodes=header.get("3DSPLNOV", 2),
                    crop_threshold=header.get("3DSPLCRP", DEFAULT_BSPLINE_CROP_THRESHOLD),
-                   cardinal_pruning=header.get("3DSPLPRN", "historical"))
+                   cardinal_pruning=header.get("3DSPLPRN", "historical"),
+                   flux_wv_power=header.get("3DSPLFWP", 0))
 
     @classmethod
     def from_file(cls, filename):
@@ -477,7 +501,7 @@ class Spline3D:
 
     # ------------------------------------------------------------------------------------------------------------------
     def __eq__(self, other):
-        """Check that two 3D splines are the same basis (nodes, basis type, stamp layout and pruning rule)."""
+        """Check that two 3D splines are the same basis (nodes, basis type, stamp layout, pruning rule, flux scaling)."""
         if not isinstance(other, Spline3D):
             return NotImplemented
         return (self.basis == other.basis and self.degree == other.degree and
@@ -485,7 +509,8 @@ class Spline3D:
                 np.array_equal(self.wv_nodes, other.wv_nodes) and np.array_equal(self.x_nodes, other.x_nodes) and
                 np.array_equal(self.y_nodes, other.y_nodes) and
                 (not self.is_bspline or self.crop_threshold == other.crop_threshold) and
-                (self.is_bspline or self.cardinal_pruning == other.cardinal_pruning))
+                (self.is_bspline or self.cardinal_pruning == other.cardinal_pruning) and
+                self.flux_wv_power == other.flux_wv_power)
 
     def __ne__(self, other):
         out = self.__eq__(other)
@@ -497,7 +522,8 @@ class Spline3D:
         return (f"Spline3D(basis='{self.basis}', degree={self.degree}, nodes (wv, y, x)=({np.size(self.wv_nodes)}, "
                 f"{np.size(self.y_nodes)}, {np.size(self.x_nodes)}), params_shape={self.params_shape}, "
                 f"stamp_size={self.stamp_size}, N_overlap_nodes={self.N_overlap_nodes}"
-                + (f", crop_threshold={self.crop_threshold})" if self.is_bspline else f", cardinal_pruning='{self.cardinal_pruning}')"))
+                + (f", crop_threshold={self.crop_threshold}" if self.is_bspline else f", cardinal_pruning='{self.cardinal_pruning}'")
+                + (f", flux_wv_power={self.flux_wv_power})" if self.flux_wv_power != 0 else ")"))
 
 
 def _padded_nonzeros(M_1d):

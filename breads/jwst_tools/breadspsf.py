@@ -346,6 +346,9 @@ def merge_3dsplines(outer_psf, inner_psf, merged_spline3d_filename, OWA_inner, I
         sp = psf["spline3d"]
         if sp.basis != spline3d.basis or sp.degree != spline3d.degree or not np.allclose(sp.wv_nodes, spline3d.wv_nodes):
             raise ValueError(f"Different spline basis or wavelength nodes: {psf['filename']} and {outers[0]['filename']}")
+        if sp.flux_wv_power != spline3d.flux_wv_power:
+            # the parameters would be in different units (flux * (wv / WV_REF)**flux_wv_power)
+            raise ValueError(f"Different flux scaling (3DSPLFWP): {psf['filename']} and {outers[0]['filename']}")
     for psf in outers[1:]:
         sp = psf["spline3d"]
         if not (np.allclose(sp.x_nodes, spline3d.x_nodes) and np.allclose(sp.y_nodes, spline3d.y_nodes)):
