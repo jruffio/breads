@@ -1949,6 +1949,44 @@ def _check_cached_spline3d(spline3d, combdataobj):
                                  f"Use a different spline3d_suffix (or utils_dir) for each 3D spline, or overwrite=True.")
 
 
+def _prepare_cal_dataobj_list(cal_files, utils_dir, targetname, combined_contnorm_spec_filename,
+                              coords_filename=None, coords_filename_filter=None, centroid_per_frame=True,
+                              mask_charge_transfer_radius=None, ra_dec_point_sources=None, aper_rad=None):
+    """
+    Read and prepare the cal files of a 3D spline fit, one data object per file (used by compute_3dsplines and
+    compute_3dsplines_joint): bad pixels and coordinates (cached in utils_dir), the centroid correction of each file
+    (coords_filename_filter with centroid_per_frame=True and no coords_filename), the charge transfer mask and the
+    point source masks. The centroid correction of a whole sequence (coords_filename, or centroid_per_frame=False) is
+    applied by the caller.
+    """
+    dataobj_list = []
+    # Define a series of processing tasks to be performed on each input file.
+    preproc_task_list = [["compute_med_filt_badpix", {"window_size": 50, "mad_threshold": 50}],
+                         ["compute_coordinates_arrays",{'targname':targetname}],
+                         ["compute_advanced_badpix",{"threshold_badpix": 10, "mppool": None,
+                                                     "combined_contnorm_filename": combined_contnorm_spec_filename}]]
+    for filename in cal_files[:]:
+        dataobj = JWSTNirspec_cal(filename, utils_dir=utils_dir)
+        dataobj.run_preproc_list(save_utils=True, load_utils=True,preproc_task_list=preproc_task_list)
+
+        if coords_filename_filter is not None and centroid_per_frame and coords_filename is None:
+            _coords_filename = glob(os.path.join(utils_dir,os.path.basename(filename).replace(".fits", coords_filename_filter)))[0]
+            dataobj.apply_coords_offset(coords_filename = _coords_filename)
+
+        if mask_charge_transfer_radius is not None:
+            dataobj.compute_charge_bleeding_mask(threshold2mask=mask_charge_transfer_radius)
+
+        if ra_dec_point_sources is not None:
+            if aper_rad is None:
+                aper_rad = 0.16
+            for ra_pl, dec_pl in ra_dec_point_sources:
+                where_pl = dataobj.where_point_source([ra_pl / 1000., dec_pl / 1000.], aper_rad)
+                dataobj.bad_pixels[where_pl] = np.nan
+
+        dataobj_list.append(dataobj)
+    return dataobj_list
+
+
 def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_filename,
                       spline3d=None,save_pickle=False, load_pickle=False,
                       coords_filename=None,coords_filename_filter = None,numthreads=1,spline3d_suffix = "",
@@ -1994,31 +2032,12 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
     if load_pickle and len(glob(pickle_filename)) >= 1:
         combdataobj = JWSTNirspec_multiple_cals.load(pickle_filename)
     else:
-        dataobj_list = []
-        # Define a series of processing tasks to be performed on each input file.
-        preproc_task_list = [["compute_med_filt_badpix", {"window_size": 50, "mad_threshold": 50}],
-                             ["compute_coordinates_arrays",{'targname':targetname}],
-                             ["compute_advanced_badpix",{"threshold_badpix": 10, "mppool": None,
-                                                         "combined_contnorm_filename": combined_contnorm_spec_filename}]]
-        for filename in cal_files[:]:
-            dataobj = JWSTNirspec_cal(filename, utils_dir=utils_dir)
-            dataobj.run_preproc_list(save_utils=True, load_utils=True,preproc_task_list=preproc_task_list)
-
-            if coords_filename_filter is not None and centroid_per_frame and coords_filename is None:
-                _coords_filename = glob(os.path.join(utils_dir,os.path.basename(filename).replace(".fits", coords_filename_filter)))[0]
-                dataobj.apply_coords_offset(coords_filename = _coords_filename)
-
-            if mask_charge_transfer_radius is not None:
-                dataobj.compute_charge_bleeding_mask(threshold2mask=mask_charge_transfer_radius)
-
-            if ra_dec_point_sources is not None:
-                if aper_rad is None:
-                    aper_rad = 0.16
-                for ra_pl, dec_pl in ra_dec_point_sources:
-                    where_pl = dataobj.where_point_source([ra_pl / 1000., dec_pl / 1000.], aper_rad)
-                    dataobj.bad_pixels[where_pl] = np.nan
-
-            dataobj_list.append(dataobj)
+        dataobj_list = _prepare_cal_dataobj_list(cal_files, utils_dir, targetname, combined_contnorm_spec_filename,
+                                                 coords_filename=coords_filename,
+                                                 coords_filename_filter=coords_filename_filter,
+                                                 centroid_per_frame=centroid_per_frame,
+                                                 mask_charge_transfer_radius=mask_charge_transfer_radius,
+                                                 ra_dec_point_sources=ra_dec_point_sources, aper_rad=aper_rad)
 
         # combined data object
         combdataobj = JWSTNirspec_multiple_cals(dataobj_list)
@@ -2075,6 +2094,118 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
     # plt.colorbar()
     # plt.show()
 
+    return combdataobj
+
+
+def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_contnorm_spec_filename_dict, spline3d,
+                            coords_filename_filter=None, numthreads=1, spline3d_suffix="", overwrite=False,
+                            mask_charge_transfer_radius=None, iterative_3dspline=True, prior3d=None,
+                            prior3d_kwargs=None):
+    """
+    Fit one 3D spline to the nrs1 and nrs2 cal files of a NIRSpec IFU sequence together (continuum normalization, then
+    star subtraction), instead of one 3D spline per detector as in compute_3dsplines.
+
+    Why: the fit of the 3D spline (fit_3dspline, radial_prior_3dspline, evaluate_3dspline) only uses the pixels'
+    coordinates, wavelengths, data and noise, and WV_REF, which is the same for both detectors of a grating; it does not
+    depend on the detector. Fitting both detectors together removes the need to redo the wavelength nodes at the inner
+    edges of the two detectors afterwards (extrapolate_3dspline_edges).
+
+    How: the cal files of each detector are prepared as in compute_3dsplines (bad pixels with that detector's 1D
+    stellar spectrum, centroid correction of each file, masks), then the data objects of both detectors are stacked
+    along the rows in one JWSTNirspec_multiple_cals object (all nrs1 files, then all nrs2 files; that class simply
+    concatenates the arrays), and the same methods as in compute_3dsplines are run on it
+    (compute_starspectrum_contnorm_3dspline and compute_starsubtraction_3dspline).
+
+    The output files have no detector in their name (e.g. jw03399001001_03106_starsub_combined_3Dspline<suffix>.fits
+    in utils_dir); their primary header has DETECTOR = "NRS1+NRS2" and the BREADS header lists the cal files of both
+    detectors (FILE0, FILE1, ...). Like the per-detector products, they can be given to create_BreadsPSF, once per
+    detector with that detector's wavelength sampling.
+
+    Parameters
+    ----------
+    cal_files_dict : dict
+        {"nrs1": list of cal files, "nrs2": list of cal files}, same grating.
+    utils_dir : str
+        Utility folder (cached products of each cal file, and the outputs).
+    targetname : str
+        Target name, for the coordinates.
+    combined_contnorm_spec_filename_dict : dict
+        {"nrs1": file, "nrs2": file}: combined 1D stellar spectrum of each detector (compute_normalized_stellar_spectrum),
+        used for the bad pixels of the files of that detector.
+    spline3d : breads.jwst_tools.spline3d.Spline3D
+        3D spline basis, with wavelength nodes spanning both detectors (e.g. default.wv_nodes_3D_joint_dict[grating]).
+    coords_filename_filter : str or None
+        End of the centroid correction file of each cal file (replaces ".fits" in the cal file name, in utils_dir),
+        e.g. the files written by fit_joint_centroid_poly. None: no correction.
+    numthreads, spline3d_suffix, overwrite, mask_charge_transfer_radius, iterative_3dspline, prior3d, prior3d_kwargs :
+        Same as compute_3dsplines.
+
+    Returns
+    -------
+    combdataobj : JWSTNirspec_multiple_cals
+        Stacked data object of both detectors.
+    """
+    detectors = ["nrs1", "nrs2"]
+    if prior3d not in (None, "radial"):
+        raise ValueError(f"Unknown prior3d '{prior3d}'. Use None or 'radial'.")
+    gratings = []
+    for detector in detectors:
+        for filename in cal_files_dict[detector]:
+            header = fits.getheader(filename)
+            if header['DETECTOR'].strip().lower() != detector:
+                raise ValueError(f"{filename} is not a {detector} file.")
+            gratings.append(header['GRATING'].strip())
+    if len(np.unique(gratings)) != 1:
+        raise ValueError(f"All the cal files must have the same grating, got {np.unique(gratings)}.")
+
+    # Prepare the files of each detector as in compute_3dsplines, then stack all of them (nrs1 first)
+    dataobj_list = []
+    for detector in detectors:
+        dataobj_list += _prepare_cal_dataobj_list(cal_files_dict[detector], utils_dir, targetname,
+                                                  combined_contnorm_spec_filename_dict[detector],
+                                                  coords_filename_filter=coords_filename_filter,
+                                                  centroid_per_frame=True,
+                                                  mask_charge_transfer_radius=mask_charge_transfer_radius)
+    combdataobj = JWSTNirspec_multiple_cals(dataobj_list)
+    del dataobj_list  # the arrays are copied in combdataobj
+
+    # Names without the detector: <program/observation/visit>_<exposure sequence>
+    splitbasename = os.path.basename(cal_files_dict["nrs1"][0]).split("_")
+    detector_stem = splitbasename[0] + "_" + splitbasename[1] + "_" + splitbasename[3]  # e.g. jw03399001001_03106_nrs1
+    joint_stem = splitbasename[0] + "_" + splitbasename[1]  # e.g. jw03399001001_03106
+    combdataobj.filename = os.path.join(os.path.dirname(combdataobj.filename), joint_stem + ".fits")
+    for key in combdataobj.default_filenames:
+        combdataobj.default_filenames[key] = combdataobj.default_filenames[key].replace(detector_stem, joint_stem)
+    combdataobj.default_filenames["compute_starspectrum_contnorm_3dspline"] = os.path.join(
+        utils_dir, joint_stem + "_starspec_contnorm_3Dspline" + spline3d_suffix + ".fits")
+    combdataobj.default_filenames["compute_starsubtraction_3dspline"] = os.path.join(
+        utils_dir, joint_stem + "_starsub_combined_3Dspline" + spline3d_suffix + ".fits")
+    # Headers of the stacked object (copies: they are shared with the first data object)
+    combdataobj.priheader = combdataobj.priheader.copy()
+    combdataobj.priheader["DETECTOR"] = "NRS1+NRS2"
+    combdataobj.breads_header = combdataobj.breads_header.copy()
+    combdataobj.breads_header["JOINTDET"] = ("nrs1+nrs2", "3D spline fitted to both detectors together")
+
+    # Same steps as compute_3dsplines
+    if not overwrite:
+        _check_cached_spline3d(spline3d, combdataobj)
+    if not overwrite and os.path.exists(combdataobj.default_filenames["compute_starsubtraction_3dspline"]):
+        return combdataobj
+
+    _out = None if overwrite else combdataobj.reload_starspectrum_contnorm_3dspline()
+    if _out is None:
+        _out = combdataobj.compute_starspectrum_contnorm_3dspline(save_utils=True, max_cores=numthreads,
+                                                                  spline3d=spline3d, prior3d=prior3d,
+                                                                  prior3d_kwargs=prior3d_kwargs)
+
+    if prior3d_kwargs is None:
+        prior3d_kwargs = {}
+    prior_nsigma = prior3d_kwargs.get("prior_nsigma", 10)
+    faint_fraction = prior3d_kwargs.get("faint_fraction", 0.1)
+    combdataobj.compute_starsubtraction_3dspline(save_utils=True, max_cores=numthreads, iterative=iterative_3dspline,
+                                                 threshold_badpix=10, only_identify_badpix=True,
+                                                 prior3d=None if prior3d is None else "contnorm",
+                                                 prior_nsigma=prior_nsigma, faint_fraction=faint_fraction)
     return combdataobj
 
 

@@ -27,6 +27,14 @@ wv_nodes_3D_dict["G235H"]["nrs2"] = np.linspace(2.40, 3.20, 5, endpoint=True)
 wv_nodes_3D_dict["G395H"]["nrs1"] = np.linspace(2.85, 4.119999999999999, 5, endpoint=True)
 wv_nodes_3D_dict["G395H"]["nrs2"] = np.linspace(4.07, 5.2999999999999945, 5, endpoint=True)
 
+# Wavelength nodes for a 3D spline fitted to nrs1 and nrs2 together (breads.jwst_reduction.reduction_utils.
+# compute_3dsplines_joint): from the first nrs1 node to the last nrs2 node, 9 nodes (2 x 5 minus 1, since the inner
+# nodes of the two detectors would otherwise overlap).
+wv_nodes_3D_joint_dict = {}
+for _grating in ["G140H", "G235H", "G395H"]:
+    wv_nodes_3D_joint_dict[_grating] = np.linspace(wv_nodes_3D_dict[_grating]["nrs1"][0],
+                                                   wv_nodes_3D_dict[_grating]["nrs2"][-1], 9, endpoint=True)
+
 x_nodes_3D_5x = np.arange(-2, 2.0001, 0.02)
 y_nodes_3D_5x = np.arange(-2, 2.0001, 0.02)
 x_nodes_3D_10x = np.arange(-2, 2.0001, 0.01)
