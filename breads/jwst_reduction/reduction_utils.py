@@ -1672,11 +1672,15 @@ def compute_normalized_stellar_spectrum(cal_files, utils_dir, combined_contnorm_
                                         mask_charge_transfer_radius=None, mppool=None,
                                         ra_dec_point_sources=None,aper_rad=None,
                                         overwrite=False,targetname=None,
-                                        spline3d_prior_filename=None, spline_basis=None):
+                                        spline3d_prior_filename=None, spline_basis=None, threshold_badpix=10):
     """
 
     Parameters
     ----------
+    threshold_badpix : float
+        Threshold of the bad pixel identification (compute_advanced_badpix), in units of the median absolute
+        deviation of the residuals. Default 10. A higher value (e.g. 50) flags fewer pixels, e.g. for fields with
+        several stars where the single star model leaves large residuals.
     wv_nodes : 1d array, Spline1D, or None
         Nodes of the 1d spline continuum model. If None, default.nodes_dict[grating][detector] is used.
         It can be a breads.jwst_tools.spline1d.Spline1D, which defines both the nodes and the spline basis.
@@ -1737,7 +1741,7 @@ def compute_normalized_stellar_spectrum(cal_files, utils_dir, combined_contnorm_
                 ["apply_coords_offset", {"coords_offset": coords_offset,"coords_filename":_coords_filename}],
                 ["compute_starspectrum_contnorm", {"wv_nodes": wv_nodes,"threshold_badpix": 100, "iterative": False,"spline3d_prior_filename":spline3d_prior_filename,
                                                    "mppool": mppool}, True, True],
-                ["compute_advanced_badpix", {"threshold_badpix": 10, "mppool": mppool, "iterative": False}, False, True],# don't save, but load, temporary reduction only
+                ["compute_advanced_badpix", {"threshold_badpix": threshold_badpix, "mppool": mppool, "iterative": False}, False, True],# don't save, but load, temporary reduction only
                 ["compute_starspectrum_contnorm", {"wv_nodes": wv_nodes,"threshold_badpix": 100, "iterative": False,"spline3d_prior_filename":spline3d_prior_filename,
                                                    "mppool": mppool}, True,False]]  # Save, but don't load, always overwrite the previous reduction
             dataobj.run_preproc_list(preproc_task_list=preproc_task_list)
