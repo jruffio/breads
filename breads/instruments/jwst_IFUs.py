@@ -357,9 +357,13 @@ class JWST_IFUs(ABC):
             Save the computed coordinates into the utils directory
         center_with_targname : bool
             if True, compute the star relative coordinates.
-        targname : str or None (optional)
-            The star name recognized by SIMBAD query.
-            if None, the target name is set accordingly to the "TARGNAME" keyword in .fits header
+        targname : str, tuple or None (optional)
+            Reference position of the relative coordinates:
+            - a star name recognized by SIMBAD (coordinates propagated to the date of the observation);
+            - None: the "TARGNAME" keyword of the primary header, resolved by SIMBAD;
+            - "header": the target position of the primary header (TARG_RA, TARG_DEC, at the time of the exposure),
+              without SIMBAD (e.g. for targets that are not in SIMBAD, or crowded fields);
+            - (ra, dec) in degrees: a fixed position.
 
         Returns
         -------
@@ -382,11 +386,20 @@ class JWST_IFUs(ABC):
 
         if center_with_targname:
             # Calculate the updated SkyCoord object for the desired date
-            if targname is None:
-                targname = hdulist[0].header["TARGNAME"]
-            host_coord = utils.propagate_coordinates_at_epoch(targname, hdulist[0].header["DATE-OBS"])
-            host_ra_deg = host_coord.ra.deg
-            host_dec_deg = host_coord.dec.deg
+            if isinstance(targname, str) and targname == "header":
+                # target position of the header, at the time of the exposure (no SIMBAD query)
+                host_ra_deg = float(hdulist[0].header["TARG_RA"])
+                host_dec_deg = float(hdulist[0].header["TARG_DEC"])
+            elif isinstance(targname, (tuple, list, np.ndarray)):
+                # fixed position (ra, dec) in degrees
+                host_ra_deg = float(targname[0])
+                host_dec_deg = float(targname[1])
+            else:
+                if targname is None:
+                    targname = hdulist[0].header["TARGNAME"]
+                host_coord = utils.propagate_coordinates_at_epoch(targname, hdulist[0].header["DATE-OBS"])
+                host_ra_deg = host_coord.ra.deg
+                host_dec_deg = host_coord.dec.deg
 
             dra_as_array = (self.ra_array - host_ra_deg) * 3600 * np.cos(np.radians(self.dec_array))
             ddec_as_array = (self.dec_array - host_dec_deg) * 3600
