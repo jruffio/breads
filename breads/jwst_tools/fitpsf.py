@@ -1,4 +1,5 @@
 import itertools
+import warnings
 from glob import glob
 import numpy as np
 import os
@@ -746,6 +747,12 @@ def plot_fitpsf_2d_results(dataobj, bestfit_model, residuals, wv0=None,
 
     interp_list = [data_interp, model_interp, res_interp]
     label_list = ["Data", label_model, "Residuals"]
+
+    # Not enough points at wv0 to interpolate one of the point clouds (e.g. a fit restricted to a few pixels): no plot
+    if data_interp is None or model_interp is None or res_interp is None:
+        warnings.warn(f"plot_fitpsf_2d_results: not enough points at wv0 = {wv0} to make the 2D plot; skipped.")
+        plt.close(fig)
+        return
 
     # Compute colour limits per panel
     data_out = data_interp(inp[0], inp[1])
