@@ -13,6 +13,16 @@ def combine_spectrum(wavelengths, fluxes, errors, bin_size):
     :param bin_size: scalar value specifying the wavelength bin size.
     :return: tuple containing three 1D arrays: the new wavelength array, the combined flux values, and the new combined flux errors.
     """
+    # No valid flux at all (e.g. an exposure of a field without any star bright enough for the continuum mask): return
+    # the bins of the finite wavelengths with NaN fluxes and errors, instead of failing on empty arrays.
+    if not np.any(np.isfinite(wavelengths) & np.isfinite(fluxes)):
+        finite_wavelengths = np.sort(wavelengths[np.isfinite(wavelengths)])
+        if finite_wavelengths.size == 0:
+            return np.array([]), np.array([]), np.array([])
+        num_bins = int((finite_wavelengths[-1] - finite_wavelengths[0]) / bin_size) + 1
+        new_wavelengths = finite_wavelengths[0] + (np.arange(num_bins) + 0.5) * bin_size
+        return new_wavelengths, np.full(num_bins, np.nan), np.full(num_bins, np.nan)
+
     # Remove NaN values from the input arrays
     nan_mask = np.logical_or(np.isnan(wavelengths), np.isnan(fluxes))
     where_mask = np.where(~nan_mask)
