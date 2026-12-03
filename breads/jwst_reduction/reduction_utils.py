@@ -3027,9 +3027,11 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
                     use_stpsf=False, use_breadspsf=True,
                     ifucoords=False,
                      scale_noise=True,
-                     flatfield = None,subtract_map=None, threshold_badpix=10):
+                     flatfield = None,subtract_map=None, threshold_badpix=10, return_fm=False):
     # threshold_badpix: outlier threshold of the bad pixel identification (compute_advanced_badpix, cached in the
     # star subtraction file of each cal file; move that file aside to recompute it with another threshold).
+    # return_fm: if True, skip the grid search and return (dataobj, fm_func, fm_paras) of the first cal file, set up
+    # exactly as for the S/N map, e.g. to look at the forward model fit at one position with breads.fit.fitfm.
 
     if not os.path.exists(utils_dir):
         os.makedirs(utils_dir)
@@ -3060,7 +3062,7 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
         print(filename)
 
         grid_search_output_filename = os.path.join(out_dir, os.path.basename(filename).replace(".fits", "_"+ suffix + ".fits"))
-        if not overwrite and os.path.exists(grid_search_output_filename):
+        if not overwrite and not return_fm and os.path.exists(grid_search_output_filename):
             with fits.open(grid_search_output_filename) as hdulist:
                 _priheader = hdulist[0].header
                 _extheader = hdulist[1].header
@@ -3513,6 +3515,9 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
             canvas[where_finite] = r
             plt.imshow(canvas,origin="lower")
             plt.show()
+
+        if return_fm:
+            return dataobj, fm_func, fm_paras
 
         if mppool is not None:
             numthreads = mppool._processes
