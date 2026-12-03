@@ -30,7 +30,8 @@ def fitpsf(dataobj, ref_dataobj = None,
            ann_width=None, padding=None, sector_area=None,
            linear_interp=True, rotate_psf=0.0, flipx=False,debug_wv_range=None,overwrite=False,
            stis_spectrum=None,poly_deg_coords=2,poly_deg_flux=1,
-            wv_min = None,wv_max = None):
+            wv_min = None,wv_max = None,
+           ifu_x_min=None, ifu_x_max=None, ifu_y_min=None, ifu_y_max=None):
     """Fit a model PSF (psfs, psfX, psfY) to a combined dataset (dataobj_list).
 
     Parameters
@@ -55,6 +56,10 @@ def fitpsf(dataobj, ref_dataobj = None,
         Inner Working Angle of the region to be fitted
     OWA : float
         Outer Working Angle of the region to be fitted
+    ifu_x_min, ifu_x_max, ifu_y_min, ifu_y_max : float or None
+        Optional rectangular mask in IFU coordinates (arcsec, the coordinates of dataobj.get_ifu_coords(), whatever the
+        coordinate frame of dataobj): only the pixels with ifu_x_min < x < ifu_x_max and ifu_y_min < y < ifu_y_max are
+        fitted, in addition to the IWA/OWA mask. None (default): no bound on that side.
     mppool : multiprocessing.Pool
             If not None, use this multiprocessing pool to parallelize the PSF fitting across wavelengths. If None, do not parallelize.
     init_centroid : (float, float)
@@ -193,6 +198,18 @@ def fitpsf(dataobj, ref_dataobj = None,
     _d = dataobj.data
     _e = dataobj.noise
     _bp = dataobj.bad_pixels
+    # Optional rectangular mask in IFU coordinates: the pixels outside are treated as bad pixels in the fit
+    if ifu_x_min is not None or ifu_x_max is not None or ifu_y_min is not None or ifu_y_max is not None:
+        _bp = np.array(_bp, dtype=float)
+        with np.errstate(invalid="ignore"):
+            if ifu_x_min is not None:
+                _bp[~(_x > ifu_x_min)] = np.nan
+            if ifu_x_max is not None:
+                _bp[~(_x < ifu_x_max)] = np.nan
+            if ifu_y_min is not None:
+                _bp[~(_y > ifu_y_min)] = np.nan
+            if ifu_y_max is not None:
+                _bp[~(_y < ifu_y_max)] = np.nan
     if ref_dataobj is not None:
         _psfX, _psfY = ref_dataobj.get_ifu_coords()
         _psfs = ref_dataobj.data
@@ -271,6 +288,10 @@ def fitpsf(dataobj, ref_dataobj = None,
         bestfit_paras_header = {"FLUXUNIT": "MJy", "COORDS": dataobj.breads_header['COORDS'],
                                 "COORUNIT": dataobj.breads_header['COORUNIT']}
         wpsfsfit_header = {"INIT_ANG": rotate_psf, "INIT_X": init_paras[0], "INIT_Y": init_paras[1]}
+        # rectangular mask in IFU coordinates, if any
+        for key, value in [("IFUXMIN", ifu_x_min), ("IFUXMAX", ifu_x_max), ("IFUYMIN", ifu_y_min), ("IFUYMAX", ifu_y_max)]:
+            if value is not None:
+                wpsfsfit_header[key] = float(value)
         _breads_header = dataobj.breads_header
         _breads_header.update(_handle_nan_header_dict(wpsfsfit_header))
         hdulist = pyfits.HDUList()

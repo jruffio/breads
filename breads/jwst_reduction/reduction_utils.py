@@ -1129,7 +1129,10 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
                                              poly_deg_coords = 2,
                                            wv_min = None, wv_max = None,
                                              coords_filename=None, coords_filename_filter=None,
-                                             centroid_per_frame=True):
+                                             centroid_per_frame=True,
+                                             ifu_coords=False,
+                                             ifu_x_min=None, ifu_x_max=None, ifu_y_min=None, ifu_y_max=None,
+                                             slice_id=None):
     """
     Fit the centroid and flux of the star with a PSF model (STPSF or BreadsPSF) on all the cal files of a sequence
     together (e.g. the dithers), as a polynomial in wavelength. Saves the fit and the polynomial coefficients of the
@@ -1149,6 +1152,19 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
     centroid_per_frame : bool
         See coords_filename_filter.
     With a recentering, the fitted centroid is the residual offset from the recentered coordinates.
+
+    ifu_coords : bool
+        If True, the coordinates of each cal file are converted to IFU coordinates (x across the slices, y along them,
+        set_coords2ifu) right after its preprocessing, before any centroid correction: the centroid corrections
+        (coords_filename, coords_filename_filter) must then be in IFU coordinates too, and the fitted centroids and
+        polynomials are in IFU coordinates. Default False (sky coordinates, as before).
+    ifu_x_min, ifu_x_max, ifu_y_min, ifu_y_max : float or None
+        Rectangular mask in IFU coordinates passed to fitpsf (only the pixels inside are fitted). Default: none.
+    slice_id : int or None
+        If given, only the pixels of this IFU slice (trace id of the cal files, 0 to 29) are fitted: the other pixels
+        are flagged as bad pixels after the combination of the files (trace_id_map interpolated with the data, see
+        jwst_IFUs.regwvs_trace_id_map). Give a fitpsf_filename
+        specific to the slice; the 2D preview (html) is also saved with the slice in its name.
 
     Returns
     -------
@@ -1186,6 +1202,8 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
         recenter_per_frame = coords_filename is None and coords_filename_filter is not None and centroid_per_frame
         if recenter_per_frame:
             pickle_filename = pickle_filename.replace(".pkl", "_recentered_per_frame.pkl")
+        if ifu_coords:
+            pickle_filename = pickle_filename.replace(".pkl", "_ifu.pkl")
 
         if load_pickle and len(glob(pickle_filename)) >= 1:
             regwvs_combdataobj = JWSTNirspec_multiple_cals.load(pickle_filename)
@@ -1200,6 +1218,9 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
             for filename in cal_files:
                 dataobj = JWSTNirspec_cal(filename, utils_dir=utils_dir)
                 dataobj.run_preproc_list(preproc_task_list=preproc_task_list)
+                # IFU coordinates (optional), before the centroid corrections, which are then in IFU coordinates too
+                if ifu_coords:
+                    dataobj.set_coords2ifu()
 
                 # Recentering of each cal file with its own centroid calibration (optional)
                 if recenter_per_frame:
@@ -1227,9 +1248,10 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
 
             # combined data object
             regwvs_combdataobj = JWSTNirspec_multiple_cals(dataobj_list)
-            regwvs_combdataobj.plot_2D_point_cloud_html(save_plot=True, overlay_pointcloud=False)
+            if slice_id is None:  # with a slice, the preview is made after the selection of the slice (below)
+                regwvs_combdataobj.plot_2D_point_cloud_html(save_plot=True, overlay_pointcloud=False)
             if save_pickle:
-                regwvs_combdataobj.save()
+                regwvs_combdataobj.save(filename=pickle_filename)  # the name that load_pickle reads
 
         # Recentering of the combined sequence with one centroid calibration (optional)
         if coords_filename is not None:
@@ -1237,6 +1259,20 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
         elif coords_filename_filter is not None and not centroid_per_frame:
             _coords_filename = glob(os.path.join(utils_dir, os.path.basename(regwvs_combdataobj.filename).replace(".fits", coords_filename_filter)))[0]
             regwvs_combdataobj.apply_coords_offset(coords_filename=_coords_filename)
+
+        # Only one slice (optional): the pixels of the other slices are flagged as bad pixels. The trace ids of the
+        # combined object continue from one file to the next (+ N_traces per file), hence the modulo.
+        if slice_id is not None:
+            if np.shape(regwvs_combdataobj.trace_id_map) != np.shape(regwvs_combdataobj.data):
+                raise ValueError(f"The trace id map {np.shape(regwvs_combdataobj.trace_id_map)} does not match the "
+                                 f"interpolated data {np.shape(regwvs_combdataobj.data)}: recompute the interpolation "
+                                 f"(_regwvs.fits files and pickle {pickle_filename} made before it was interpolated).")
+            with np.errstate(invalid="ignore"):
+                slice_id_map = np.mod(regwvs_combdataobj.trace_id_map, regwvs_combdataobj.N_traces)
+            regwvs_combdataobj.bad_pixels = np.array(regwvs_combdataobj.bad_pixels, dtype=float)
+            regwvs_combdataobj.bad_pixels[slice_id_map != slice_id] = np.nan
+            regwvs_combdataobj.filename = regwvs_combdataobj.filename.replace(".fits", "_slice{0:02d}.fits".format(slice_id))
+            regwvs_combdataobj.plot_2D_point_cloud_html(save_plot=True, overlay_pointcloud=False)
 
         # Derive the first guess centrois from a narrow wavelength region
         if init_centroid is None:
@@ -1246,7 +1282,9 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
             bestfit_paras, _, _, _ = fitpsf(regwvs_combdataobj, use_stpsf=use_stpsf,use_breadspsf=use_breadspsf,
                                             IWA=IWA_init, OWA=OWA_init, out_filename=None,
                                             overwrite=False, mppool=mppool, debug_wv_range=debug_wv_range,
-                                            poly_deg_coords=0)
+                                            poly_deg_coords=0,
+                                            ifu_x_min=ifu_x_min, ifu_x_max=ifu_x_max,
+                                            ifu_y_min=ifu_y_min, ifu_y_max=ifu_y_max)
             init_centroid = (np.nanmedian(bestfit_paras[0, :, 2]), np.nanmedian(bestfit_paras[0, :, 3]))
 
         ######
@@ -1256,8 +1294,115 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
                                                                IWA=IWA, OWA=OWA, out_filename=fitpsf_filename,
                                                                overwrite=overwrite, mppool=mppool, debug_wv_range=None,
                                                                stis_spectrum=stis_spectrum, poly_deg_coords=poly_deg_coords,
-                                                                   wv_min = wv_min, wv_max = wv_max)
+                                                                   wv_min = wv_min, wv_max = wv_max,
+                                                               ifu_x_min=ifu_x_min, ifu_x_max=ifu_x_max,
+                                                               ifu_y_min=ifu_y_min, ifu_y_max=ifu_y_max)
     return poly_centroid_filename,poly_fluxcal_filename
+
+
+def _fit_centroid_poly_clipped(wavelengths, centroids, poly_deg):
+    """
+    Polynomial in wavelength fitted to centroids, then refitted without the points more than 10 times the median
+    absolute deviation away from the first fit (same as analyze_fitpsf_results in breads.jwst_tools.fitpsf).
+    """
+    finite = np.isfinite(centroids)
+    _w = wavelengths[finite]
+    _c = centroids[finite]
+    poly_p = np.polyfit(_w, _c, deg=poly_deg)
+    res = _c - np.polyval(poly_p, _w)
+    within_thresh = np.where(np.abs(res) < 10 * median_abs_deviation(res))
+    return np.polyfit(_w[within_thresh], _c[within_thresh], deg=poly_deg)
+
+
+def fit_joint_centroid_poly(fitpsf_filename_nrs1, fitpsf_filename_nrs2, out_filenames, poly_deg=6,
+                            outer_edge_fraction=0.05, inner_edge_fraction=0.1, plot_filename=None):
+    """
+    Fit one centroid correction (a polynomial in wavelength for x and for y) to the PSF fits of nrs1 and nrs2 together,
+    and save it in the format of the _poly_centroid_ files of fitpsf, for every file in out_filenames.
+
+    Why: the centroid correction is a polynomial in absolute wavelength (micron) that apply_coords_offset subtracts from
+    the coordinates, so the same polynomial applies to both detectors. Fitting it to both detectors at once makes the
+    correction of an exposure continuous between the detectors (e.g. a constant, poly_deg=0, for both).
+
+    The centroids versus wavelength are read from the fitpsf outputs (BESTPARA, mean over the sectors, x = index 2,
+    y = index 3), on the wavelength sampling default.wv_sampling_dict[grating][detector]. Each detector's band is
+    masked over outer_edge_fraction at its outer edge (blue end of nrs1, red end of nrs2) and inner_edge_fraction at its
+    inner edge (red end of nrs1, blue end of nrs2), where the centroids are less reliable. The fit is that of
+    analyze_fitpsf_results (np.polyfit, refit without the 10 x MAD outliers).
+
+    Parameters
+    ----------
+    fitpsf_filename_nrs1, fitpsf_filename_nrs2 : str
+        fitpsf output files (e.g. <cal>_fitspsf_breadspsf<suffix>.fits) of the same exposure, or of the same sequence.
+    out_filenames : list of str
+        Text files written with the coefficients ([poly_p_x, poly_p_y], as np.savetxt in analyze_fitpsf_results),
+        e.g. one per cal file of both detectors, named for coords_filename_filter (compute_3dsplines,
+        recenter_coordinates_of_sequence_nirspec, ...).
+    poly_deg : int
+        Degree of the polynomials.
+    outer_edge_fraction, inner_edge_fraction : float
+        Fractions of each detector's band masked at its outer and inner edges.
+    plot_filename : str or None
+        If given, save a plot of the centroids and of the fit.
+
+    Returns
+    -------
+    poly_p_x, poly_p_y : arrays
+        Polynomial coefficients (np.polyval convention).
+    """
+    wavelengths = []
+    centroids_x = []
+    centroids_y = []
+    plot_data = []
+    for detector, fitpsf_filename in [("nrs1", fitpsf_filename_nrs1), ("nrs2", fitpsf_filename_nrs2)]:
+        with fits.open(fitpsf_filename) as hdulist:
+            grating = hdulist[0].header["GRATING"].strip()
+            file_detector = hdulist[0].header["DETECTOR"].strip().lower()
+            bestfit_paras = hdulist["BESTPARA"].data
+        if file_detector != detector:
+            raise ValueError(f"{fitpsf_filename} is a {file_detector} file, expected {detector}.")
+        mean_paras = np.nanmean(bestfit_paras, axis=0)
+        wv = default.wv_sampling_dict[grating][detector]
+        if len(wv) != mean_paras.shape[0]:
+            raise ValueError(f"{fitpsf_filename}: {mean_paras.shape[0]} wavelengths, but the default wavelength "
+                             f"sampling of {grating} {detector} has {len(wv)}.")
+        if detector == "nrs1":
+            blue_fraction, red_fraction = outer_edge_fraction, inner_edge_fraction
+        else:
+            blue_fraction, red_fraction = inner_edge_fraction, outer_edge_fraction
+        bandpass = wv[-1] - wv[0]
+        inside = (wv > wv[0] + blue_fraction * bandpass) & (wv < wv[-1] - red_fraction * bandpass)
+        wavelengths.append(wv[inside])
+        centroids_x.append(mean_paras[inside, 2])
+        centroids_y.append(mean_paras[inside, 3])
+        plot_data.append((wv, mean_paras[:, 2], mean_paras[:, 3], inside))
+    wavelengths = np.concatenate(wavelengths)
+    poly_p_x = _fit_centroid_poly_clipped(wavelengths, np.concatenate(centroids_x), poly_deg)
+    poly_p_y = _fit_centroid_poly_clipped(wavelengths, np.concatenate(centroids_y), poly_deg)
+
+    for out_filename in out_filenames:
+        np.savetxt(out_filename, [poly_p_x, poly_p_y], delimiter=' ')
+
+    if plot_filename is not None:
+        fig, axes = plt.subplots(2, 1, figsize=(12, 7), sharex=True)
+        for k, poly_p in [(1, poly_p_x), (2, poly_p_y)]:
+            ax = axes[k - 1]
+            for wv, cx, cy, inside in plot_data:
+                c = [cx, cy][k - 1]
+                ax.plot(wv[inside], c[inside], ".", markersize=1, color="tab:blue")
+                ax.plot(wv[~inside], c[~inside], ".", markersize=1, color="lightgray")
+                ax.plot(wv, np.polyval(poly_p, wv), color="tab:orange")
+            ax.set_ylabel(["x", "y"][k - 1] + " centroid (arcsec)")
+            good = np.concatenate([[cx, cy][k - 1][inside] for wv, cx, cy, inside in plot_data])
+            lo, hi = np.nanpercentile(good, 1), np.nanpercentile(good, 99)
+            ax.set_ylim(lo - 0.5 * (hi - lo), hi + 0.5 * (hi - lo))
+        axes[0].set_title(f"Joint centroid polynomial (degree {poly_deg}): {os.path.basename(fitpsf_filename_nrs1)} + nrs2")
+        axes[1].set_xlabel("wavelength (micron)")
+        plt.tight_layout()
+        plt.savefig(plot_filename, dpi=150)
+        plt.close(fig)
+
+    return poly_p_x, poly_p_y
 
 
 def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnorm_spec_filename,fitpsf_filename_perframe_suffix,
@@ -1276,7 +1421,9 @@ def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnor
                                            plot_combined = True,
                                            wv_min = None, wv_max = None,
                                            coords_filename=None, coords_filename_filter=None,
-                                           centroid_per_frame=True):
+                                           centroid_per_frame=True,
+                                           ifu_coords=False,
+                                           ifu_x_min=None, ifu_x_max=None, ifu_y_min=None, ifu_y_max=None):
     """
     Fit the centroid and flux of the star with a PSF model (STPSF or BreadsPSF) on each cal file on its own, as a
     polynomial in wavelength (one _poly_centroid_ and one _poly_fluxcal_ text file per cal file).
@@ -1294,6 +1441,13 @@ def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnor
         centroid_per_frame : bool
             See coords_filename_filter.
     With a recentering, the fitted centroid is the residual offset from the recentered coordinates.
+
+    ifu_coords : bool
+        If True, the coordinates of each cal file are converted to IFU coordinates (set_coords2ifu) right after its
+        preprocessing, before any centroid correction (which must then be in IFU coordinates too); the fitted centroids
+        and polynomials are then in IFU coordinates. Default False (sky coordinates).
+    ifu_x_min, ifu_x_max, ifu_y_min, ifu_y_max : float or None
+        Rectangular mask in IFU coordinates passed to fitpsf (only the pixels inside are fitted). Default: none.
 
         cal_files:
         utils_dir:
@@ -1383,6 +1537,9 @@ def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnor
         if overwrite or len(glob(poly_centroid_filename)) == 0:
             dataobj = JWSTNirspec_cal(filename, utils_dir=utils_dir)
             dataobj.run_preproc_list(save_utils=True, load_utils=True, preproc_task_list=preproc_task_list)
+            # IFU coordinates (optional), before the centroid corrections, which are then in IFU coordinates too
+            if ifu_coords:
+                dataobj.set_coords2ifu()
 
             # Recentering with an existing centroid calibration (optional)
             if coords_filename is not None:
@@ -1404,7 +1561,9 @@ def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnor
                 bestfit_paras, _, _, _ = fitpsf(dataobj,use_stpsf=use_stpsf, use_breadspsf=use_breadspsf,
                                                 IWA=IWA_init, OWA=OWA_init, out_filename=None,
                                                 overwrite=True, mppool=mppool, debug_wv_range=debug_wv_range,
-                                                poly_deg_coords=0)
+                                                poly_deg_coords=0,
+                                                ifu_x_min=ifu_x_min, ifu_x_max=ifu_x_max,
+                                                ifu_y_min=ifu_y_min, ifu_y_max=ifu_y_max)
                 _init_centroid = np.array([np.nanmedian(bestfit_paras[0, :, 2]), np.nanmedian(bestfit_paras[0, :, 3])])
             else:
                 _init_centroid=  np.array(init_centroid)
@@ -1433,7 +1592,9 @@ def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnor
                                                                    overwrite=overwrite, mppool=mppool, debug_wv_range=None,
                                                                    stis_spectrum=stis_spectrum,
                                                                    poly_deg_coords=poly_deg_coords,
-                                                                   wv_min = wv_min, wv_max = wv_max)
+                                                                   wv_min = wv_min, wv_max = wv_max,
+                                                                   ifu_x_min=ifu_x_min, ifu_x_max=ifu_x_max,
+                                                                   ifu_y_min=ifu_y_min, ifu_y_max=ifu_y_max)
 
             if plot_combined:
                 _med_bestfit_paras = np.nanmean(bestfit_paras, axis=0)
