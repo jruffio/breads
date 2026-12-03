@@ -918,7 +918,7 @@ def _get_bkg_bad_pixels(rate_dataobj,cal_trace_id_map,dq_rate,rn_noise,poisson_n
 def clean_rate_nirspec_per_file(rate_file, cal_file_dir, clean_dir, N_nodes=40,
                                 clean_1f_noise=True,model_charge_transfer=False,
                               utils_dir=None, init_centroid=None,mppool=None,targetname=None,extend_sat=2,
-                                verbose=True):
+                                verbose=True, use_breadspsf=True):
     """
     Remove the 1/f noise  and/or the charge transferfrom rate files of the NIRSpec IFU.
     Inspired by NSClean but different implementation using column-wise splines.
@@ -998,8 +998,9 @@ def clean_rate_nirspec_per_file(rate_file, cal_file_dir, clean_dir, N_nodes=40,
     if model_charge_transfer:
         if verbose:
             print("Modeling and subtracting charge transfer from saturated pixels...")
+        # use_breadspsf: True for the default BreadsPSF of $BREADS_DATA/BreadsPSF, or a BreadsPSF file name (see fitpsf)
         charge_transfer_model = fit_charge_transfer_nirspec(rate_dataobj,bkg_bad_pixels,rn_noise,poisson_noise,targetname=targetname,mppool=mppool,
-                                                            use_stpsf=False,use_breadspsf=True,init_centroid=init_centroid)
+                                                            use_stpsf=False,use_breadspsf=use_breadspsf,init_centroid=init_centroid)
         priheader.add_history('Subtracted charge transfer')
 
         new_rate_im -= charge_transfer_model
@@ -1033,7 +1034,7 @@ def clean_rate_nirspec_per_file(rate_file, cal_file_dir, clean_dir, N_nodes=40,
 
 def clean_rate_nirspec(rate_files, stage2_dir, output_dir, N_nodes=40, clean_1f_noise=True,model_charge_transfer=False,
                     utils_dir=None, init_centroid=None, overwrite=False, save_plots=True,targetname=None, mppool=None,
-                       extend_sat=2):
+                       extend_sat=2, use_breadspsf=True):
     """
     Remove the 1/f noise and optionally the charge transfer from rate files. The cleaned rate.fits files are saved in output_dir.
     An initial reduction of the rate.fits and cal.fits (stage 1 and 2) need to be available before running this function.
@@ -1061,6 +1062,9 @@ def clean_rate_nirspec(rate_files, stage2_dir, output_dir, N_nodes=40, clean_1f_
         Default is to SKIP re-reducing anything already reduced.
     save_plots : bool
         Whether to save the plots of the cleaned up rate files. Default is True.
+    use_breadspsf : bool or str
+        PSF of the charge transfer model: True (default) for the default BreadsPSF of $BREADS_DATA/BreadsPSF, or a
+        BreadsPSF file name (a full path is used as is; see fitpsf). Only used with model_charge_transfer=True.
 
 
     Returns
@@ -1093,7 +1097,8 @@ def clean_rate_nirspec(rate_files, stage2_dir, output_dir, N_nodes=40, clean_1f_
         N_files_processed += 1
         clean_rate_nirspec_per_file(rate_file, stage2_dir, output_dir,N_nodes=N_nodes,
                                   clean_1f_noise=clean_1f_noise,model_charge_transfer=model_charge_transfer, utils_dir=utils_dir,
-                                  init_centroid=init_centroid,targetname=targetname, mppool=mppool,extend_sat=extend_sat)
+                                  init_centroid=init_centroid,targetname=targetname, mppool=mppool,extend_sat=extend_sat,
+                                  use_breadspsf=use_breadspsf)
         # Print out the time benchmark
         time1 = time.perf_counter()
         print(f"\tNoise Clean Runtime so far: {time1 - time0:0.4f} seconds\n")
@@ -4151,7 +4156,7 @@ def compute_snr_grid_miri(cal_files, channel, utils_dir, out_dir,
 
 def run_complete_stage1_2_nirspec(uncal_files, output_root_dir, utils_dir, overwrite=False,numthreads=1,
                           clean_1f_noise = True, model_charge_transfer=False,mppool=None,targetname=None,
-                                  extend_sat=2, sflat_nrs1=None, sflat_nrs2=None):
+                                  extend_sat=2, sflat_nrs1=None, sflat_nrs2=None, use_breadspsf=True):
     """
     Overarching top-level function to invoke stage1, stage2, 1/f noise cleaning code on rate maps, and stage2 again with cleaned rate maps.
 
@@ -4165,6 +4170,9 @@ def run_complete_stage1_2_nirspec(uncal_files, output_root_dir, utils_dir, overw
         Path to a custom S-flat for NRS1, passed to both run_stage2_nirspec calls. Default is None (CRDS S-flat).
     sflat_nrs2 : str or None
         Same as sflat_nrs1, for NRS2.
+    use_breadspsf : bool or str
+        PSF of the charge transfer model (model_charge_transfer=True): True (default) for the default BreadsPSF of
+        $BREADS_DATA/BreadsPSF, or a BreadsPSF file name, or a dict {"nrs1": file, "nrs2": file} (one per detector).
 
     Returns
     -------
@@ -4193,10 +4201,23 @@ def run_complete_stage1_2_nirspec(uncal_files, output_root_dir, utils_dir, overw
                                        sflat_nrs1=sflat_nrs1, sflat_nrs2=sflat_nrs2)
         if model_charge_transfer or clean_1f_noise:
             # Subtract charge transfer
-            _rate_files = clean_rate_nirspec(_rate_files, stage2_outdir, stage1_clean_outdir, N_nodes=40,utils_dir=utils_dir,
-                                             overwrite=overwrite, save_plots=True,mppool=mppool,targetname=targetname,
-                                             clean_1f_noise=clean_1f_noise,model_charge_transfer=model_charge_transfer,
-                                             extend_sat=extend_sat)
+            if isinstance(use_breadspsf, dict):
+                # one BreadsPSF per detector: clean the files of each detector with its own PSF (same order as before)
+                _cleaned_rate_files = []
+                for _rate_file in _rate_files:
+                    _detector = fits.getheader(_rate_file)['DETECTOR'].strip().lower()
+                    _cleaned_rate_files += clean_rate_nirspec([_rate_file], stage2_outdir, stage1_clean_outdir, N_nodes=40,
+                                                              utils_dir=utils_dir, overwrite=overwrite, save_plots=True,
+                                                              mppool=mppool, targetname=targetname,
+                                                              clean_1f_noise=clean_1f_noise,
+                                                              model_charge_transfer=model_charge_transfer,
+                                                              extend_sat=extend_sat, use_breadspsf=use_breadspsf[_detector])
+                _rate_files = _cleaned_rate_files
+            else:
+                _rate_files = clean_rate_nirspec(_rate_files, stage2_outdir, stage1_clean_outdir, N_nodes=40,utils_dir=utils_dir,
+                                                 overwrite=overwrite, save_plots=True,mppool=mppool,targetname=targetname,
+                                                 clean_1f_noise=clean_1f_noise,model_charge_transfer=model_charge_transfer,
+                                                 extend_sat=extend_sat, use_breadspsf=use_breadspsf)
 
             cal_files[grating] = run_stage2_nirspec(_rate_files, stage2_clean_outdir, skip_cubes=True,
                                                    overwrite=overwrite, TA=False, cleanflicker_skip=False, save_plots=True,
