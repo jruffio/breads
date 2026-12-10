@@ -235,7 +235,7 @@ def run_stage2(uncal_files, output_dir, skip_cubes=True, overwrite=False, TA=Fal
                               cleanflicker_skip=nsclean_skip, save_plots=save_plots)
 
 def run_stage2_nirspec(rate_files, output_dir, skip_cubes=True, overwrite=False, TA=False, cleanflicker_skip=True, save_plots=True,
-                       sflat_nrs1=None, sflat_nrs2=None):
+                       sflat_nrs1=None, sflat_nrs2=None, leakcal_files=None):
     """
     Run pipeline stage 2 for JWST/NIRSpec, with some customizations for reductions
     intended to be used with breads for IFU high contrast
@@ -267,12 +267,20 @@ def run_stage2_nirspec(rate_files, output_dir, skip_cubes=True, overwrite=False,
         Note that existing cal files are not re-reduced unless overwrite=True or a new output_dir is used.
     sflat_nrs2 : str or None
         Same as sflat_nrs1, for NRS2 files.
+    leakcal_files : dict or None
+        Optional leakcal exposure of each rate file, {rate file: leakcal rate file} (see pair_leakcal_rate_files).
+        For a rate file in the dictionary, Spec2Pipeline is called with a spec2 association (written in output_dir as
+        <rate file name>_spec2_asn.json) listing the rate file as "science" member and its leakcal as the only member
+        of type "imprint" (the jwst pipeline name for leakcal exposures), so that the imprint_subtract step subtracts
+        it (with a single such member, the jwst pipeline uses it without matching the dither position). Default None:
+        no leakcal subtraction.
 
     Returns
     -------
     cal_files : list of str
         List of cal filenames produced by stage 2
     """
+    import json
     from jwst.pipeline import Spec2Pipeline
 
     # We need to check that the desired output directories exist, and if not create them
@@ -324,8 +332,23 @@ def run_stage2_nirspec(rate_files, output_dir, skip_cubes=True, overwrite=False,
             step_parameters['flat_field'] = {'override_sflat': sflat}
         spec2.save_bsub = True
 
+        # Input: the rate file, or a spec2 association with its leakcal exposure (member type "imprint" in jwst)
+        spec2_input = rate_file
+        if leakcal_files is not None and rate_file in leakcal_files:
+            product_name = os.path.basename(rate_file).replace("_rate.fits", "")
+            asn = {"asn_type": "spec2", "asn_rule": "breads_leakcal", "asn_id": "breads", "asn_pool": "breads",
+                   "program": str(fits.getheader(rate_file)["PROGRAM"]),
+                   "products": [{"name": product_name,
+                                 "members": [{"expname": os.path.abspath(rate_file), "exptype": "science"},
+                                             {"expname": os.path.abspath(leakcal_files[rate_file]),
+                                              "exptype": "imprint"}]}]}
+            spec2_input = os.path.join(output_dir, product_name + "_spec2_asn.json")
+            with open(spec2_input, "w") as f:
+                json.dump(asn, f, indent=2)
+            print(f"\tLeakcal subtraction: {os.path.basename(leakcal_files[rate_file])}")
+
         # choose what results to save and from what steps
-        spec2.call(rate_file, save_results=True, output_dir=output_dir,
+        spec2.call(spec2_input, save_results=True, output_dir=output_dir,
                    steps=step_parameters)
 
         # Print out the time benchmark
@@ -918,7 +941,7 @@ def _get_bkg_bad_pixels(rate_dataobj,cal_trace_id_map,dq_rate,rn_noise,poisson_n
 def clean_rate_nirspec_per_file(rate_file, cal_file_dir, clean_dir, N_nodes=40,
                                 clean_1f_noise=True,model_charge_transfer=False,
                               utils_dir=None, init_centroid=None,mppool=None,targetname=None,extend_sat=2,
-                                verbose=True, use_breadspsf=True):
+                                verbose=True, use_breadspsf=True, cal_filename=None):
     """
     Remove the 1/f noise  and/or the charge transferfrom rate files of the NIRSpec IFU.
     Inspired by NSClean but different implementation using column-wise splines.
@@ -962,7 +985,10 @@ def clean_rate_nirspec_per_file(rate_file, cal_file_dir, clean_dir, N_nodes=40,
 
     # Look for the cal file corresponding to the rate file being processed.
     # We will use the information stored in the cal file later: eg the mask of science slices or the wcs header.
-    cal_filename = os.path.join(cal_file_dir, basename.replace("_rate.fits", "_cal.fits"))
+    # cal_filename can be given instead (e.g. for a leakcal exposure, the cal file of its science exposure: same
+    # pointing, same slice geometry on the detector).
+    if cal_filename is None:
+        cal_filename = os.path.join(cal_file_dir, basename.replace("_rate.fits", "_cal.fits"))
     if len(glob(cal_filename)) == 0:
         raise Exception("Could not find the corresponding cal file. Please run stage 2 without cleaning first.")
 
@@ -1034,7 +1060,7 @@ def clean_rate_nirspec_per_file(rate_file, cal_file_dir, clean_dir, N_nodes=40,
 
 def clean_rate_nirspec(rate_files, stage2_dir, output_dir, N_nodes=40, clean_1f_noise=True,model_charge_transfer=False,
                     utils_dir=None, init_centroid=None, overwrite=False, save_plots=True,targetname=None, mppool=None,
-                       extend_sat=2, use_breadspsf=True):
+                       extend_sat=2, use_breadspsf=True, cal_files=None):
     """
     Remove the 1/f noise and optionally the charge transfer from rate files. The cleaned rate.fits files are saved in output_dir.
     An initial reduction of the rate.fits and cal.fits (stage 1 and 2) need to be available before running this function.
@@ -1065,6 +1091,10 @@ def clean_rate_nirspec(rate_files, stage2_dir, output_dir, N_nodes=40, clean_1f_
     use_breadspsf : bool or str
         PSF of the charge transfer model: True (default) for the default BreadsPSF of $BREADS_DATA/BreadsPSF, or a
         BreadsPSF file name (a full path is used as is; see fitpsf). Only used with model_charge_transfer=True.
+    cal_files : dict or None
+        Optional {rate file: cal file} giving the cal file to use (slice footprint, coordinates) for some rate files,
+        instead of the cal file of the same name in stage2_dir (e.g. leakcal exposures, which have no cal file, use
+        the cal file of their science exposure). Default None.
 
 
     Returns
@@ -1098,7 +1128,8 @@ def clean_rate_nirspec(rate_files, stage2_dir, output_dir, N_nodes=40, clean_1f_
         clean_rate_nirspec_per_file(rate_file, stage2_dir, output_dir,N_nodes=N_nodes,
                                   clean_1f_noise=clean_1f_noise,model_charge_transfer=model_charge_transfer, utils_dir=utils_dir,
                                   init_centroid=init_centroid,targetname=targetname, mppool=mppool,extend_sat=extend_sat,
-                                  use_breadspsf=use_breadspsf)
+                                  use_breadspsf=use_breadspsf,
+                                  cal_filename=None if cal_files is None else cal_files.get(rate_file))
         # Print out the time benchmark
         time1 = time.perf_counter()
         print(f"\tNoise Clean Runtime so far: {time1 - time0:0.4f} seconds\n")
@@ -1137,7 +1168,7 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
                                              centroid_per_frame=True,
                                              ifu_coords=False,
                                              ifu_x_min=None, ifu_x_max=None, ifu_y_min=None, ifu_y_max=None,
-                                             slice_id=None):
+                                             slice_id=None, slice_distortion=None):
     """
     Fit the centroid and flux of the star with a PSF model (STPSF or BreadsPSF) on all the cal files of a sequence
     together (e.g. the dithers), as a polynomial in wavelength. Saves the fit and the polynomial coefficients of the
@@ -1170,6 +1201,12 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
         are flagged as bad pixels after the combination of the files (trace_id_map interpolated with the data, see
         jwst_IFUs.regwvs_trace_id_map). Give a fitpsf_filename
         specific to the slice; the 2D preview (html) is also saved with the slice in its name.
+    slice_distortion : None, True, str or dict
+        Correction of the NIRSpec slice distortion (JWSTNirspec_cal.apply_slice_distortion). None (default): no
+        correction. True: the default file of the grating and detector in $BREADS_DATA/NIRSpec_slice_distortion.
+        A file name, or a dict {"nrs1": file, "nrs2": file}: that file. It is applied to each cal file right after
+        run_preproc_list, before any centroid correction, mask or fit, as the recentering is: the cached
+        preprocessing products always hold uncorrected coordinates.
 
     Returns
     -------
@@ -1209,6 +1246,8 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
             pickle_filename = pickle_filename.replace(".pkl", "_recentered_per_frame.pkl")
         if ifu_coords:
             pickle_filename = pickle_filename.replace(".pkl", "_ifu.pkl")
+        if slice_distortion:
+            pickle_filename = pickle_filename.replace(".pkl", "_slicedist.pkl")
 
         if load_pickle and len(glob(pickle_filename)) >= 1:
             regwvs_combdataobj = JWSTNirspec_multiple_cals.load(pickle_filename)
@@ -1223,6 +1262,9 @@ def recenter_coordinates_of_sequence_nirspec(cal_files, utils_dir,combined_contn
             for filename in cal_files:
                 dataobj = JWSTNirspec_cal(filename, utils_dir=utils_dir)
                 dataobj.run_preproc_list(preproc_task_list=preproc_task_list)
+                # slice distortion (optional), on the preprocessed (cached, uncorrected) coordinates
+                if slice_distortion:
+                    dataobj.apply_slice_distortion(distortion_filename=slice_distortion)
                 # IFU coordinates (optional), before the centroid corrections, which are then in IFU coordinates too
                 if ifu_coords:
                     dataobj.set_coords2ifu()
@@ -1428,7 +1470,8 @@ def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnor
                                            coords_filename=None, coords_filename_filter=None,
                                            centroid_per_frame=True,
                                            ifu_coords=False,
-                                           ifu_x_min=None, ifu_x_max=None, ifu_y_min=None, ifu_y_max=None):
+                                           ifu_x_min=None, ifu_x_max=None, ifu_y_min=None, ifu_y_max=None,
+                                           slice_distortion=None):
     """
     Fit the centroid and flux of the star with a PSF model (STPSF or BreadsPSF) on each cal file on its own, as a
     polynomial in wavelength (one _poly_centroid_ and one _poly_fluxcal_ text file per cal file).
@@ -1479,7 +1522,12 @@ def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnor
             Don't include wavelength less than wv_min in the fit. If None, default is 10% of the bandpass mask on the edges.
         wv_max : float
             Don't include wavelength greater than wv_max in the fit. If None, default is 10% of the bandpass mask on the edges.
-
+        slice_distortion : None, True, str or dict
+            Correction of the NIRSpec slice distortion (JWSTNirspec_cal.apply_slice_distortion). None (default): no
+            correction. True: the default file of the grating and detector in $BREADS_DATA/NIRSpec_slice_distortion.
+            A file name, or a dict {"nrs1": file, "nrs2": file}: that file. It is applied to each cal file right after
+            run_preproc_list, before any centroid correction, mask or fit, as the recentering is: the cached
+            preprocessing products always hold uncorrected coordinates.
     """
 
     if not os.path.exists(utils_dir):
@@ -1542,6 +1590,9 @@ def recenter_coordinates_per_frame_nirspec(cal_files, utils_dir,combined_contnor
         if overwrite or len(glob(poly_centroid_filename)) == 0:
             dataobj = JWSTNirspec_cal(filename, utils_dir=utils_dir)
             dataobj.run_preproc_list(save_utils=True, load_utils=True, preproc_task_list=preproc_task_list)
+            # slice distortion (optional), on the preprocessed (cached, uncorrected) coordinates
+            if slice_distortion:
+                dataobj.apply_slice_distortion(distortion_filename=slice_distortion)
             # IFU coordinates (optional), before the centroid corrections, which are then in IFU coordinates too
             if ifu_coords:
                 dataobj.set_coords2ifu()
@@ -1951,7 +2002,8 @@ def _check_cached_spline3d(spline3d, combdataobj):
 
 def _prepare_cal_dataobj_list(cal_files, utils_dir, targetname, combined_contnorm_spec_filename,
                               coords_filename=None, coords_filename_filter=None, centroid_per_frame=True,
-                              mask_charge_transfer_radius=None, ra_dec_point_sources=None, aper_rad=None):
+                              mask_charge_transfer_radius=None, ra_dec_point_sources=None, aper_rad=None,
+                              slice_distortion=None):
     """
     Read and prepare the cal files of a 3D spline fit, one data object per file (used by compute_3dsplines and
     compute_3dsplines_joint): bad pixels and coordinates (cached in utils_dir), the centroid correction of each file
@@ -1967,7 +2019,10 @@ def _prepare_cal_dataobj_list(cal_files, utils_dir, targetname, combined_contnor
                                                      "combined_contnorm_filename": combined_contnorm_spec_filename}]]
     for filename in cal_files[:]:
         dataobj = JWSTNirspec_cal(filename, utils_dir=utils_dir)
-        dataobj.run_preproc_list(save_utils=True, load_utils=True,preproc_task_list=preproc_task_list)
+        dataobj.run_preproc_list(save_utils=True, load_utils=True, preproc_task_list=preproc_task_list)
+        # slice distortion (optional), on the preprocessed (cached, uncorrected) coordinates
+        if slice_distortion:
+            dataobj.apply_slice_distortion(distortion_filename=slice_distortion)
 
         if coords_filename_filter is not None and centroid_per_frame and coords_filename is None:
             _coords_filename = glob(os.path.join(utils_dir,os.path.basename(filename).replace(".fits", coords_filename_filter)))[0]
@@ -1991,7 +2046,8 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
                       spline3d=None,save_pickle=False, load_pickle=False,
                       coords_filename=None,coords_filename_filter = None,numthreads=1,spline3d_suffix = "",
                       centroid_per_frame=True, overwrite=False,mask_charge_transfer_radius=None,ra_dec_point_sources=None,aper_rad =None,
-                      subtract_comp = None,iterative_3dspline=True, prior3d=None, prior3d_kwargs=None):
+                      subtract_comp = None,iterative_3dspline=True, prior3d=None, prior3d_kwargs=None,
+                      slice_distortion=None):
     """
     Fit a 3D spline (x, y, wavelength) to a sequence of NIRSpec IFU cal files (continuum normalization, then star
     subtraction), e.g. to build a BreadsPSF (see breads.jwst_tools.breadspsf.create_BreadsPSF).
@@ -2017,6 +2073,12 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
             faint_fraction : fraction of the faintest pixels used to compute the noise floor (default 0.1).
         prior_nsigma and faint_fraction are also passed to the star subtraction (compute_starsubtraction_3dspline),
         where they set the minimum width of its prior; the other settings are only used by the continuum normalization.
+    slice_distortion : None, True, str or dict
+        Correction of the NIRSpec slice distortion (JWSTNirspec_cal.apply_slice_distortion). None (default): no
+        correction. True: the default file of the grating and detector in $BREADS_DATA/NIRSpec_slice_distortion.
+        A file name, or a dict {"nrs1": file, "nrs2": file}: that file. It is applied to each cal file right after
+        run_preproc_list, before any centroid correction, mask or fit, as the recentering is: the cached
+        preprocessing products always hold uncorrected coordinates.
     """
 
     if prior3d not in (None, "radial"):
@@ -2029,6 +2091,8 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
 
     splitbasename = os.path.basename(cal_files[0]).split("_")
     pickle_filename = os.path.join(utils_dir,splitbasename[0] + "_" + splitbasename[1] + "_" + splitbasename[3]+ "_sky"+spline3d_suffix+".pkl")
+    if slice_distortion is not None:
+        pickle_filename = pickle_filename.replace(".pkl", "_slicedist.pkl")
     if load_pickle and len(glob(pickle_filename)) >= 1:
         combdataobj = JWSTNirspec_multiple_cals.load(pickle_filename)
     else:
@@ -2037,7 +2101,8 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
                                                  coords_filename_filter=coords_filename_filter,
                                                  centroid_per_frame=centroid_per_frame,
                                                  mask_charge_transfer_radius=mask_charge_transfer_radius,
-                                                 ra_dec_point_sources=ra_dec_point_sources, aper_rad=aper_rad)
+                                                 ra_dec_point_sources=ra_dec_point_sources, aper_rad=aper_rad,
+                                                 slice_distortion=slice_distortion)
 
         # combined data object
         combdataobj = JWSTNirspec_multiple_cals(dataobj_list)
@@ -2098,9 +2163,10 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
 
 
 def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_contnorm_spec_filename_dict, spline3d,
+                            coords_filename=None,
                             coords_filename_filter=None, numthreads=1, spline3d_suffix="", overwrite=False,
                             mask_charge_transfer_radius=None, iterative_3dspline=True, prior3d=None,
-                            prior3d_kwargs=None):
+                            prior3d_kwargs=None, slice_distortion=None):
     """
     Fit one 3D spline to the nrs1 and nrs2 cal files of a NIRSpec IFU sequence together (continuum normalization, then
     star subtraction), instead of one 3D spline per detector as in compute_3dsplines.
@@ -2134,11 +2200,21 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
         used for the bad pixels of the files of that detector.
     spline3d : breads.jwst_tools.spline3d.Spline3D
         3D spline basis, with wavelength nodes spanning both detectors (e.g. default.wv_nodes_3D_joint_dict[grating]).
+    coords_filename : str or None
+        One centroid correction (a _poly_centroid_ text file, e.g. written by fit_joint_centroid_poly from the sequence
+        fits of both detectors) applied to all the cal files of both detectors. If given, coords_filename_filter is
+        ignored.
     coords_filename_filter : str or None
         End of the centroid correction file of each cal file (replaces ".fits" in the cal file name, in utils_dir),
         e.g. the files written by fit_joint_centroid_poly. None: no correction.
     numthreads, spline3d_suffix, overwrite, mask_charge_transfer_radius, iterative_3dspline, prior3d, prior3d_kwargs :
         Same as compute_3dsplines.
+    slice_distortion : None, True, str or dict
+        Correction of the NIRSpec slice distortion (JWSTNirspec_cal.apply_slice_distortion). None (default): no
+        correction. True: the default file of the grating and detector in $BREADS_DATA/NIRSpec_slice_distortion.
+        A file name, or a dict {"nrs1": file, "nrs2": file}: that file. It is applied to each cal file right after
+        run_preproc_list, before any centroid correction, mask or fit, as the recentering is: the cached
+        preprocessing products always hold uncorrected coordinates.
 
     Returns
     -------
@@ -2163,11 +2239,16 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
     for detector in detectors:
         dataobj_list += _prepare_cal_dataobj_list(cal_files_dict[detector], utils_dir, targetname,
                                                   combined_contnorm_spec_filename_dict[detector],
+                                                  coords_filename=coords_filename,
                                                   coords_filename_filter=coords_filename_filter,
                                                   centroid_per_frame=True,
-                                                  mask_charge_transfer_radius=mask_charge_transfer_radius)
+                                                  mask_charge_transfer_radius=mask_charge_transfer_radius,
+                                                  slice_distortion=slice_distortion)
     combdataobj = JWSTNirspec_multiple_cals(dataobj_list)
     del dataobj_list  # the arrays are copied in combdataobj
+    # One centroid correction for all the files of both detectors (optional; the per-file corrections are then skipped)
+    if coords_filename is not None:
+        combdataobj.apply_coords_offset(coords_filename=coords_filename)
 
     # Names without the detector: <program/observation/visit>_<exposure sequence>
     splitbasename = os.path.basename(cal_files_dict["nrs1"][0]).split("_")
@@ -2532,12 +2613,21 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                     use_stpsf=False, use_breadspsf=True,
                     load_pickle=True,
                     save_pickle=True,
-                    ifucoords=False):
+                    ifucoords=False,
+                    threshold_badpix=10,
+                    N_pix_min=None):
     # - modes:
     # 	- raw
     # 	- 1dspline
     # 	- RDI
     # 	- ASDI
+    # threshold_badpix: threshold of the bad pixel identification (compute_advanced_badpix, or compute_starsubtraction
+    # in the 1dspline modes), in units of the median absolute deviation of the residuals (default 10). The bad pixels
+    # are cached in the _starsub file of each cal file, and an existing cache file is reloaded whatever the threshold.
+    # N_pix_min: minimum number of valid pixels within aper_radius of a grid point (at a given wavelength) to fit its
+    # flux, passed to build_cube. None (default) is build_cube's default, half of the pixels expected if all the
+    # cal files cover the grid point: (pi * aper_radius**2 / 0.1**2 * N_files) / 2. Use a smaller value when the cal
+    # files do not all cover the same field (e.g. a scan of the field across the slices).
 
     if suffix is None:
         suffix = mode
@@ -2600,16 +2690,16 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                                  ["compute_coordinates_arrays", {'targname': targetname}]]
 
             if mode == "1dspline":
-                _task = ["compute_starsubtraction", {"threshold_badpix": 10, "mppool": mppool,
+                _task = ["compute_starsubtraction", {"threshold_badpix": threshold_badpix, "mppool": mppool,
                                                      "combined_contnorm_filename": combined_contnorm_spec_filename,
                                                      "load_starspectrum_contnorm": None}]
             elif mode == "1dspline_with_prior":
-                _task = ["compute_starsubtraction", {"threshold_badpix": 10, "mppool": mppool,
+                _task = ["compute_starsubtraction", {"threshold_badpix": threshold_badpix, "mppool": mppool,
                                                      "combined_contnorm_filename": combined_contnorm_spec_filename,
                                                      "load_starspectrum_contnorm": dataobj.default_filenames[
                                                          "compute_starspectrum_contnorm"]}]
             else:
-                _task = ["compute_advanced_badpix", {"threshold_badpix": 10, "mppool": mppool,
+                _task = ["compute_advanced_badpix", {"threshold_badpix": threshold_badpix, "mppool": mppool,
                                                      "combined_contnorm_filename": combined_contnorm_spec_filename}]
             preproc_task_list.append(_task)
             dataobj.run_preproc_list(save_utils=True, load_utils=True, preproc_task_list=preproc_task_list)
@@ -2713,7 +2803,7 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                      use_breadspsf=use_breadspsf, use_stpsf=use_stpsf,
                      out_filename=build_cube_filename, overwrite=overwrite,
                      mppool=mppool, aper_radius=aper_radius,
-                     debug_wv_range=None, N_pix_min=None,
+                     debug_wv_range=None, N_pix_min=N_pix_min,
                      linear_interp=False)
 
     flux_cube, fluxerr_cube, x_grid, y_grid, wv_sampling = out
@@ -4285,9 +4375,59 @@ def compute_snr_grid_miri(cal_files, channel, utils_dir, out_dir,
 #  Function to invoke all reduction steps in one go
 
 
+def pair_leakcal_rate_files(rate_files, max_offset_difference=1e-3):
+    """
+    Split NIRSpec IFU rate files into science and leakcal exposures (header IS_IMPRT = True), and give each science
+    exposure its leakcal: the one with the same detector, grating, filter, observation and background target flag,
+    taken at the same pointing (dither offsets XOFFSET, YOFFSET within max_offset_difference arcsec).
+
+    The pairing is done here instead of by the jwst imprint step, which matches the dither position number (PATT_NUM):
+    some programs (e.g. 6641) scan the field with separate exposures that all have PATT_NUM = 1.
+
+    Returns
+    -------
+    science_files : list of str
+        The science rate files, in the input order.
+    leakcal_files : dict
+        {science rate file: its leakcal rate file}
+    """
+    science_files = []
+    all_leakcal_files = []
+    headers = {}
+    for rate_file in rate_files:
+        header = fits.getheader(rate_file, 0)
+        headers[rate_file] = header
+        if bool(header.get("IS_IMPRT", False)):
+            all_leakcal_files.append(rate_file)
+        else:
+            science_files.append(rate_file)
+
+    def setup(header):
+        return (header["DETECTOR"], header["GRATING"], header["FILTER"], str(header["OBSERVTN"]),
+                bool(header.get("BKGDTARG", False)))
+
+    leakcal_files = {}
+    for science_file in science_files:
+        science_header = headers[science_file]
+        best_file, best_distance = None, np.inf
+        for leakcal_file in all_leakcal_files:
+            leakcal_header = headers[leakcal_file]
+            if setup(leakcal_header) != setup(science_header):
+                continue
+            distance = np.hypot(float(leakcal_header["XOFFSET"]) - float(science_header["XOFFSET"]),
+                                float(leakcal_header["YOFFSET"]) - float(science_header["YOFFSET"]))
+            if distance < best_distance:
+                best_file, best_distance = leakcal_file, distance
+        if best_file is None or best_distance > max_offset_difference:
+            raise ValueError(f"No leakcal exposure at the pointing of {os.path.basename(science_file)} "
+                             f"(closest: {best_file}, {best_distance} arcsec).")
+        leakcal_files[science_file] = best_file
+    return science_files, leakcal_files
+
+
 def run_complete_stage1_2_nirspec(uncal_files, output_root_dir, utils_dir, overwrite=False,numthreads=1,
                           clean_1f_noise = True, model_charge_transfer=False,mppool=None,targetname=None,
-                                  extend_sat=2, sflat_nrs1=None, sflat_nrs2=None, use_breadspsf=True):
+                                  extend_sat=2, sflat_nrs1=None, sflat_nrs2=None, use_breadspsf=True, leakcal=False):
     """
     Overarching top-level function to invoke stage1, stage2, 1/f noise cleaning code on rate maps, and stage2 again with cleaned rate maps.
 
@@ -4304,6 +4444,19 @@ def run_complete_stage1_2_nirspec(uncal_files, output_root_dir, utils_dir, overw
     use_breadspsf : bool or str
         PSF of the charge transfer model (model_charge_transfer=True): True (default) for the default BreadsPSF of
         $BREADS_DATA/BreadsPSF, or a BreadsPSF file name, or a dict {"nrs1": file, "nrs2": file} (one per detector).
+    leakcal : bool
+        If True, uncal_files contains science exposures and their leakcal exposures (header IS_IMPRT = True), for
+        the subtraction of the MSA shutter leakage by the imprint_subtract step of stage 2. Science and leakcal
+        exposures are processed the same way, except for the charge transfer subtraction (science only):
+        1. stage 1 for all the files;
+        2. each science exposure is paired with the leakcal taken at the same pointing (pair_leakcal_rate_files);
+           stage 2 of the science exposures only, each with its (uncleaned) leakcal subtracted;
+        3. cleaning of the rate files: science exposures as requested (1/f noise, charge transfer); leakcal exposures
+           1/f noise only (if clean_1f_noise), with the cal file of their science exposure for the slice footprint;
+        4. stage 2 of the cleaned science exposures, each with its cleaned leakcal subtracted. When the jwst
+           clean_flicker_noise step runs (second stage 2), it is applied to the leakcal exposure too.
+        The stage 2 folders and the returned cal files contain the science exposures only.
+        Default False: every input file is processed as a science exposure (as before).
 
     Returns
     -------
@@ -4327,9 +4480,14 @@ def run_complete_stage1_2_nirspec(uncal_files, output_root_dir, utils_dir, overw
             stage2_clean_outdir = os.path.join(output_root_dir, grating + "_stage2_cleaned")
 
         _rate_files = run_stage1_nirspec(uncal_files_dict[grating], stage1_outdir, overwrite=overwrite,maximum_cores=f"{numthreads}")
+        # Leakcal (optional): only the science exposures go through stage 2, with their leakcal subtracted
+        leakcal_files = None
+        if leakcal:
+            _rate_files, leakcal_files = pair_leakcal_rate_files(_rate_files)
+            print(f"{grating}: {len(_rate_files)} science exposures, each with its leakcal exposure")
         cal_files[grating] = run_stage2_nirspec(_rate_files, stage2_outdir, skip_cubes=True, overwrite=overwrite, TA=False,
                                        cleanflicker_skip=True, save_plots=True,
-                                       sflat_nrs1=sflat_nrs1, sflat_nrs2=sflat_nrs2)
+                                       sflat_nrs1=sflat_nrs1, sflat_nrs2=sflat_nrs2, leakcal_files=leakcal_files)
         if model_charge_transfer or clean_1f_noise:
             # Subtract charge transfer
             if isinstance(use_breadspsf, dict):
@@ -4350,9 +4508,30 @@ def run_complete_stage1_2_nirspec(uncal_files, output_root_dir, utils_dir, overw
                                                  clean_1f_noise=clean_1f_noise,model_charge_transfer=model_charge_transfer,
                                                  extend_sat=extend_sat, use_breadspsf=use_breadspsf)
 
+            # leakcal: the leakcal rate files are cleaned like the science ones, but without the charge transfer
+            # subtraction, using the cal file of their science exposure; then each cleaned science rate file gets its
+            # cleaned leakcal (matched by file name)
+            if leakcal_files is not None:
+                science_cal_of_leakcal = {}
+                for science_rate, leakcal_rate in leakcal_files.items():
+                    science_cal_of_leakcal[leakcal_rate] = os.path.join(
+                        stage2_outdir, os.path.basename(science_rate).replace("_rate.fits", "_cal.fits"))
+                leakcal_rates = sorted(set(leakcal_files.values()))
+                if clean_1f_noise:
+                    cleaned_leakcal_rates = clean_rate_nirspec(leakcal_rates, stage2_outdir, stage1_clean_outdir,
+                                                               N_nodes=40, utils_dir=utils_dir, overwrite=overwrite,
+                                                               save_plots=True, mppool=mppool, targetname=targetname,
+                                                               clean_1f_noise=True, model_charge_transfer=False,
+                                                               extend_sat=extend_sat, cal_files=science_cal_of_leakcal)
+                    cleaned_leakcal_of = dict(zip(leakcal_rates, cleaned_leakcal_rates))
+                else:
+                    cleaned_leakcal_of = {f: f for f in leakcal_rates}  # no 1/f noise cleaning requested
+                leakcal_files_by_name = {os.path.basename(k): cleaned_leakcal_of[v] for k, v in leakcal_files.items()}
+                leakcal_files = {f: leakcal_files_by_name[os.path.basename(f)] for f in _rate_files}
             cal_files[grating] = run_stage2_nirspec(_rate_files, stage2_clean_outdir, skip_cubes=True,
                                                    overwrite=overwrite, TA=False, cleanflicker_skip=False, save_plots=True,
-                                                   sflat_nrs1=sflat_nrs1, sflat_nrs2=sflat_nrs2)
+                                                   sflat_nrs1=sflat_nrs1, sflat_nrs2=sflat_nrs2,
+                                                   leakcal_files=leakcal_files)
 
     return cal_files
 

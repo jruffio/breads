@@ -22,6 +22,37 @@ from breads.jwst_tools.spectra import combine_spectrum
 from breads.jwst_tools.default_nirspec import wv_ref_dict
 
 
+# Types of slice distortion files, in the order of preference of the default file (user 2026-12-10): with the chromatic
+# trend common to all slices (STPSF), chromatic relative to a reference slice, one constant per slice; then the former
+# names of the last two.
+SLICE_DISTORTION_KINDS = ["chromatic_n_trend", "chromatic", "broadband", "polynomial", "constant"]
+
+# Header keywords of the CRDS reference files that define the NIRSpec IFU coordinates (assign_wcs). A slice distortion
+# calibration is only valid for data whose coordinates were computed with the same files.
+SLICE_DISTORTION_WCS_KEYWORDS = ["R_IFUSLI", "R_IFUPOS", "R_IFUFOR", "R_FORE", "R_OTE", "R_FPA", "R_CAMERA", "R_COLLIM",
+                                 "R_DISPER", "R_MSA"]
+
+
+def read_slice_distortion_metadata(filename):
+    """
+    Versions recorded in a slice distortion file: the comment lines "# key: value" at the top of the file, e.g.
+    "# CAL_VER: 3.0.0", "# CRDS_CTX: jwst_1584.pmap", "# R_IFUSLI: crds://jwst_nirspec_ifuslicer_0019.asdf". Returns a
+    dict (empty for a file without such lines, e.g. older files).
+    """
+    metadata = {}
+    with open(filename) as f:
+        for line in f:
+            if not line.startswith("#"):
+                break
+            content = line[1:].strip()
+            if ":" in content:
+                key, value = content.split(":", 1)
+                key = key.strip()
+                if key == "CAL_VER" or key == "CRDS_CTX" or key in SLICE_DISTORTION_WCS_KEYWORDS:
+                    metadata[key] = value.strip()
+    return metadata
+
+
 class JWSTNirspec_cal(JWST_IFUs):
     def __init__(self, filename=None, utils_dir=None, save_utils=True,
                  load_utils=True,
@@ -719,6 +750,219 @@ class JWSTNirspec_cal(JWST_IFUs):
         self.ifuy_nodes = ifuy_nodes
         return subtracted_im, star_model, spline_paras0, wv_nodes, ifuy_nodes
 
+
+    def apply_slice_distortion(self, distortion_filename=None, kind=None, check_detector=True, check_versions="error"):
+        """
+        Correct the coordinates of each slice for its distortion: an offset in IFU x and y that is a polynomial in
+        wavelength, one per slice. Like apply_coords_offset (which applies one offset to all the pixels), but slice by
+        slice:
+            x -= P_x,s(wavelength), y -= P_y,s(wavelength) for the pixels of slice s.
+
+        The calibration is a csv file (one per grating and detector, e.g. made by the program 6641 distortion
+        calibration). By default (distortion_filename=None), it is taken from the BREADS_DATA folder (environment
+        variable), as for the default BreadsPSF:
+            $BREADS_DATA/NIRSpec_slice_distortion/<grating>_<detector>_slice_distortion_<kind>_jwst<version>_<date>.csv
+        (e.g. G395H_nrs1_slice_distortion_chromatic_jwst3.0.0_20261208.csv; see default_slice_distortion_filename), where
+        kind is the type of correction (SLICE_DISTORTION_KINDS, in the order of preference of the default):
+        "chromatic_n_trend" (polynomial in wavelength per slice, including the chromatic trend common to all slices
+        measured with STPSF), "chromatic" (polynomial in wavelength per slice, relative to a reference slice; the trend
+        common to all slices is left to the recentering) and "broadband" (one constant offset per slice); kind can force
+        one of them. The file has one
+        row per slice, with the columns slice, x_c0, x_c1, ..., y_c0, y_c1, ... where x_ck (y_ck) is the coefficient of
+        wavelength**k (wavelength in micron) of the offset in IFU x (y) in arcsec. Missing powers are 0; other columns
+        (errors, detector, grating, ...) are allowed; lines starting with # are comments. If the file has detector or
+        grating columns, they are checked against the header (check_detector=True).
+
+        The offsets are in IFU coordinates. If the coordinates of the object are in sky coordinates, the offset of each
+        pixel is rotated to sky coordinates (as get_sky_coords) before it is subtracted. The slice of each pixel is
+        given by trace_id_map (modulo N_traces for a combined object, whose trace ids continue from one file to the
+        next; rounded for interpolated maps). Pixels of slices not in the file are not corrected (a warning is
+        printed).
+
+        Versions: the distortion is measured on coordinates computed by the JWST pipeline (assign_wcs) with given CRDS
+        reference files, so it is only valid for data reduced the same way. The file records, in comment lines
+        "# key: value", the pipeline version (CAL_VER), the CRDS context (CRDS_CTX) and the reference files of the IFU
+        coordinates (SLICE_DISTORTION_WCS_KEYWORDS: R_IFUSLI, R_IFUPOS, ...), and they are compared with the primary
+        header of the data (check_versions):
+        - a different reference file: error (check_versions="error", default) or warning (check_versions="warn");
+        - a different pipeline version only: warning;
+        - the CRDS context is not checked (it changes for any reference file of any instrument), only reported;
+        - no version information in the file or in the header: warning.
+        check_versions=False skips these checks.
+
+        The name of the file applied is recorded in the BREADS header (keyword SLICDIST, and its pipeline version in
+        SLICDJWS), so that the products saved with that header keep track of the correction.
+        Can only be called after compute_coordinates_arrays (coordinates and trace_id_map defined).
+
+        Parameters
+        ----------
+        distortion_filename : None, True, str or dict
+            Csv file of the slice distortion. None (default) or True: the file of the grating and detector in
+            $BREADS_DATA/NIRSpec_slice_distortion (see above). A dict {detector: file name} (e.g. {"nrs1": ...,
+            "nrs2": ...}) gives the file of the detector of the data (header DETECTOR).
+        kind : str or None
+            Only with distortion_filename=None: "chromatic_n_trend", "chromatic" or "broadband" to choose the default
+            file; None (default): the first of them that exists.
+        check_detector : bool
+            Check the detector and grating columns of the file (if any) against the header. Default True.
+        check_versions : "error", "warn" or False
+            What to do if the reference files of the IFU coordinates recorded in the file differ from those of the data
+            (see above). Default "error".
+
+        Returns
+        -------
+        x, y : 2d arrays
+            The corrected coordinates (also modifies self.x and self.y).
+        """
+        import pandas as pd
+        # True means the default file; a dict gives one file per detector
+        if distortion_filename is True:
+            distortion_filename = None
+        if isinstance(distortion_filename, dict):
+            detector = str(self.priheader["DETECTOR"]).strip().lower()
+            distortion_filename = distortion_filename[detector]
+        if distortion_filename is None:
+            distortion_filename = self.default_slice_distortion_filename(kind=kind)
+        table = pd.read_csv(distortion_filename, comment="#")
+        if check_detector:
+            for column, keyword in [("detector", "DETECTOR"), ("grating", "GRATING")]:
+                if column in table.columns:
+                    expected = str(self.priheader[keyword]).strip().upper()
+                    values = set(str(v).strip().upper() for v in table[column])
+                    if values != {expected}:
+                        raise ValueError(f"{distortion_filename}: {column} {sorted(values)} does not match the data "
+                                         f"({keyword} = {expected})")
+        metadata = read_slice_distortion_metadata(distortion_filename)
+        if check_versions:
+            self._check_slice_distortion_versions(distortion_filename, metadata, check_versions)
+        if getattr(self, "trace_id_map", None) is None or np.shape(self.trace_id_map) != np.shape(self.x):
+            raise ValueError("trace_id_map is not defined or does not match the coordinates: run "
+                             "compute_coordinates_arrays first")
+
+        slice_map = np.round(np.array(self.trace_id_map, dtype=float))
+        n_traces = getattr(self, "N_traces", None)
+        if n_traces is not None:
+            slice_map = np.mod(slice_map, n_traces)
+
+        def coefficients(row, axis):
+            # coefficient of wavelength**k for k = 0, 1, ... (missing powers: 0)
+            powers = sorted(int(c.split("_c")[1]) for c in table.columns
+                            if c.startswith(axis + "_c") and c.split("_c")[1].isdigit())
+            coeffs = np.zeros(max(powers) + 1 if len(powers) > 0 else 1)
+            for k in powers:
+                coeffs[k] = row[f"{axis}_c{k}"]
+            return coeffs
+
+        offset_x = np.zeros(np.shape(self.x))
+        offset_y = np.zeros(np.shape(self.y))
+        corrected = np.zeros(np.shape(self.x), dtype=bool)
+        for _, row in table.iterrows():
+            in_slice = slice_map == int(row["slice"])
+            if not np.any(in_slice):
+                continue
+            wavelengths = self.wavelengths[in_slice]
+            offset_x[in_slice] = np.polynomial.polynomial.polyval(wavelengths, coefficients(row, "x"))
+            offset_y[in_slice] = np.polynomial.polynomial.polyval(wavelengths, coefficients(row, "y"))
+            corrected[in_slice] = True
+        missing = np.isfinite(slice_map) & ~corrected
+        if np.any(missing):
+            print(f"WARNING apply_slice_distortion: slices {sorted(set(slice_map[missing].astype(int)))} are not in "
+                  f"{os.path.basename(distortion_filename)}; not corrected")
+
+        if self.verbose:
+            print(f"Applying the slice distortion of {distortion_filename}")
+        # record which correction was applied (kept in the products that save the BREADS header)
+        self.breads_header["SLICDIST"] = (os.path.basename(distortion_filename), "apply_slice_distortion file")
+        self.breads_header["SLICDJWS"] = (metadata.get("CAL_VER", "unknown"), "jwst version of the SLICDIST file")
+        # The offsets are defined in IFU coordinates: correct there, then convert back to the frame of the data
+        # (get_ifu_coords raises an error for an unknown frame)
+        ifux, ifuy = self.get_ifu_coords()
+        ifux = ifux - offset_x
+        ifuy = ifuy - offset_y
+        if "ifu" in self.breads_header['COORDS']:
+            self.x, self.y = ifux, ifuy
+        else:
+            self.x, self.y = self.get_sky_coords(ifux=ifux, ifuy=ifuy)
+        return self.x, self.y
+
+    def default_slice_distortion_filename(self, kind=None):
+        """
+        Default slice distortion file of the grating and detector of the data (header GRATING and DETECTOR), in
+        $BREADS_DATA/NIRSpec_slice_distortion/: <grating>_<detector>_slice_distortion_<kind>_jwst<version>_<YYYYMMDD>.csv
+        (the type of correction, the jwst pipeline version of the data the calibration was made with, and the date the
+        file was made, so that the history of the corrections is kept). Among the files of a kind: the most recent one
+        made with the jwst version of the data (header CAL_VER) if there is one, otherwise the most recent one of any
+        version (its versions are then checked by apply_slice_distortion). Older names without the version
+        (..._<kind>_<YYYYMMDD>.csv) or without the date (..._<kind>.csv) are still accepted (oldest). Kind: the first of
+        SLICE_DISTORTION_KINDS ("chromatic_n_trend", "chromatic", "broadband"; then the former names "polynomial",
+        "constant") that has a file, or the kind given. Raises an error if there is no file.
+        """
+        breads_data = os.getenv("BREADS_DATA")
+        if breads_data is None:
+            raise ValueError("The environment variable BREADS_DATA is not defined: give distortion_filename instead.")
+        folder = os.path.join(breads_data, "NIRSpec_slice_distortion")
+        grating = str(self.priheader["GRATING"]).strip().upper()
+        detector = str(self.priheader["DETECTOR"]).strip().lower()
+        kinds = SLICE_DISTORTION_KINDS if kind is None else [kind]
+        data_version = str(self.priheader["CAL_VER"]).strip() if "CAL_VER" in self.priheader else None
+        looked_for = []
+        for k in kinds:
+            stem = f"{grating}_{detector}_slice_distortion_{k}"
+            looked_for.append(stem + "_jwst<version>_<YYYYMMDD>.csv")
+            candidates = []  # (date, version or None, file)
+            for filename in glob(os.path.join(folder, stem + "*.csv")):
+                end = os.path.basename(filename)[len(stem):-4]  # "", "_<date>" or "_jwst<version>_<date>"
+                parts = end.split("_")[1:]
+                if len(parts) == 0:
+                    candidates.append(("0", None, filename))
+                elif len(parts) == 1 and parts[0].isdigit():
+                    candidates.append((parts[0], None, filename))
+                elif len(parts) == 2 and parts[0].startswith("jwst") and parts[1].isdigit():
+                    candidates.append((parts[1], parts[0][4:], filename))
+            if len(candidates) == 0:
+                continue
+            matching = [c for c in candidates if data_version is not None and c[1] == data_version]
+            # most recent date (YYYYMMDD sorts as text; undated files count as "0")
+            return max(matching if len(matching) > 0 else candidates, key=lambda c: (c[0], c[2]))[2]
+        raise FileNotFoundError(f"No slice distortion file for {grating} {detector}: looked for "
+                                f"{', '.join(looked_for)} in {folder}")
+
+    def _check_slice_distortion_versions(self, distortion_filename, metadata, check_versions="error"):
+        """
+        Compare the versions recorded in a slice distortion file (read_slice_distortion_metadata) with the primary
+        header of the data (see apply_slice_distortion): a different reference file of the IFU coordinates is an error
+        (check_versions="error") or a warning ("warn"); a different jwst version is a warning; missing information is a
+        warning; the CRDS context is only reported.
+        """
+        name = os.path.basename(distortion_filename)
+        header = self.priheader
+        if len(metadata) == 0:
+            print(f"WARNING apply_slice_distortion: {name} has no version information (jwst version, reference files); "
+                  f"cannot check that it matches the data")
+            return
+        context = (f"(file: jwst {metadata.get('CAL_VER', '?')}, {metadata.get('CRDS_CTX', '?')}; data: jwst "
+                   f"{header.get('CAL_VER', '?')}, {header.get('CRDS_CTX', '?')})")
+        different, unknown = [], []
+        for keyword in SLICE_DISTORTION_WCS_KEYWORDS:
+            if keyword not in metadata:
+                continue
+            if keyword not in header:
+                unknown.append(keyword)
+            elif str(header[keyword]).strip() != metadata[keyword]:
+                different.append(f"{keyword}: file {metadata[keyword]}, data {str(header[keyword]).strip()}")
+        if len(different) > 0:
+            message = (f"{name} was made with other reference files of the IFU coordinates than the data "
+                       f"{context}: " + "; ".join(different) + ". The slice distortion depends on them: measure it "
+                       f"again for these reference files, or use check_versions='warn' to apply it anyway.")
+            if check_versions == "error":
+                raise ValueError(message)
+            print("WARNING apply_slice_distortion: " + message)
+        if len(unknown) > 0:
+            print(f"WARNING apply_slice_distortion: the data header has no {', '.join(unknown)}; cannot check that "
+                  f"{name} matches the data {context}")
+        if "CAL_VER" in metadata and "CAL_VER" in header and str(header["CAL_VER"]).strip() != metadata["CAL_VER"]:
+            print(f"WARNING apply_slice_distortion: {name} was made with another jwst pipeline version {context}; the "
+                  f"reference files of the IFU coordinates " + ("differ (see above)." if different else "are the same."))
 
     def mask_interp_elements_too_far_from_bin_edges(self, dwv_threshold):
         """ Mask interpolated elements too far from the edge bins
