@@ -2166,7 +2166,7 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
                             coords_filename=None,
                             coords_filename_filter=None, numthreads=1, spline3d_suffix="", overwrite=False,
                             mask_charge_transfer_radius=None, iterative_3dspline=True, prior3d=None,
-                            prior3d_kwargs=None, slice_distortion=None):
+                            prior3d_kwargs=None, slice_distortion=None, subtract_comp=None):
     """
     Fit one 3D spline to the nrs1 and nrs2 cal files of a NIRSpec IFU sequence together (continuum normalization, then
     star subtraction), instead of one 3D spline per detector as in compute_3dsplines.
@@ -2215,6 +2215,17 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
         A file name, or a dict {"nrs1": file, "nrs2": file}: that file. It is applied to each cal file right after
         run_preproc_list, before any centroid correction, mask or fit, as the recentering is: the cached
         preprocessing products always hold uncorrected coordinates.
+    subtract_comp : None, dict or list of dicts
+        Point source(s) (e.g. a companion) to subtract from the data before the 3D spline is fitted, as in
+        compute_3dsplines (e.g. for the reference roll of ADI with the self-subtraction correction). Each dict has the
+        keys "centroid" ([RA, Dec] offsets in arcsec, the frame of the data object), "OWA" (radius in arcsec of the
+        subtracted model) and "spectrum_func" (flux of the source vs wavelength in micron), and optionally
+        "use_breadspsf" (BreadsPSF file name; default: the default BreadsPSF of the grating and detector). The model
+        (project_psf_model, mode "breadspsf") is computed for each cal file with the BreadsPSF of ITS detector, after
+        all the coordinate corrections and before the files of both detectors are stacked: on the stacked object the
+        BreadsPSF of the first detector would be used for both. The same spectrum_func is used for both detectors, so
+        it must cover the wavelengths of both. Give a different spline3d_suffix for each subtracted model: a cached
+        3D spline with the same suffix is returned without refitting.
 
     Returns
     -------
@@ -2234,20 +2245,41 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
     if len(np.unique(gratings)) != 1:
         raise ValueError(f"All the cal files must have the same grating, got {np.unique(gratings)}.")
 
+    if subtract_comp is not None:
+        comps = [subtract_comp] if isinstance(subtract_comp, dict) else list(subtract_comp)
+        for comp in comps:
+            missing = [k for k in ("centroid", "OWA", "spectrum_func") if k not in comp]
+            if missing:
+                raise ValueError(f"subtract_comp is missing the key(s) {missing}.")
+
     # Prepare the files of each detector as in compute_3dsplines, then stack all of them (nrs1 first)
     dataobj_list = []
     for detector in detectors:
-        dataobj_list += _prepare_cal_dataobj_list(cal_files_dict[detector], utils_dir, targetname,
-                                                  combined_contnorm_spec_filename_dict[detector],
-                                                  coords_filename=coords_filename,
-                                                  coords_filename_filter=coords_filename_filter,
-                                                  centroid_per_frame=True,
-                                                  mask_charge_transfer_radius=mask_charge_transfer_radius,
-                                                  slice_distortion=slice_distortion)
+        _list = _prepare_cal_dataobj_list(cal_files_dict[detector], utils_dir, targetname,
+                                          combined_contnorm_spec_filename_dict[detector],
+                                          coords_filename=coords_filename,
+                                          coords_filename_filter=coords_filename_filter,
+                                          centroid_per_frame=True,
+                                          mask_charge_transfer_radius=mask_charge_transfer_radius,
+                                          slice_distortion=slice_distortion)
+        if subtract_comp is not None:
+            # The point source model needs this detector's BreadsPSF (chosen from each file's header), so it is
+            # subtracted file by file before stacking. The sequence centroid correction (coords_filename), which is
+            # otherwise applied to the stacked object below, is applied to each file first: it is the same offset of
+            # the coordinates either way (apply_coords_offset acts on each pixel with its own wavelength).
+            for dataobj in _list:
+                if coords_filename is not None:
+                    dataobj.apply_coords_offset(coords_filename=coords_filename)
+                for comp in comps:
+                    dataobj.data -= project_psf_model(dataobj, save_utils=False, mode="breadspsf",
+                                                      centroid=comp["centroid"], OWA=comp["OWA"],
+                                                      spectrum_func=comp["spectrum_func"],
+                                                      use_breadspsf=comp.get("use_breadspsf", None))
+        dataobj_list += _list
     combdataobj = JWSTNirspec_multiple_cals(dataobj_list)
     del dataobj_list  # the arrays are copied in combdataobj
     # One centroid correction for all the files of both detectors (optional; the per-file corrections are then skipped)
-    if coords_filename is not None:
+    if coords_filename is not None and subtract_comp is None:
         combdataobj.apply_coords_offset(coords_filename=coords_filename)
 
     # Names without the detector: <program/observation/visit>_<exposure sequence>
@@ -2266,6 +2298,8 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
     combdataobj.priheader["DETECTOR"] = "NRS1+NRS2"
     combdataobj.breads_header = combdataobj.breads_header.copy()
     combdataobj.breads_header["JOINTDET"] = ("nrs1+nrs2", "3D spline fitted to both detectors together")
+    if subtract_comp is not None:
+        combdataobj.breads_header["SUBCOMP"] = (len(comps), "point sources subtracted before the 3D spline fit")
 
     # Same steps as compute_3dsplines
     if not overwrite:
@@ -2615,12 +2649,21 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                     save_pickle=True,
                     ifucoords=False,
                     threshold_badpix=10,
-                    N_pix_min=None):
+                    N_pix_min=None,
+                    slice_distortion=None):
     # - modes:
     # 	- raw
     # 	- 1dspline
     # 	- RDI
     # 	- ASDI
+    # slice_distortion: None, True, str or dict. Correction of the NIRSpec slice distortion
+    # (JWSTNirspec_cal.apply_slice_distortion), as in compute_3dsplines / compute_3dsplines_joint. None (default): no
+    # correction. True: the default file of the grating and detector in $BREADS_DATA/NIRSpec_slice_distortion. A file
+    # name, or a dict {"nrs1": file, "nrs2": file}: that file. It is applied to each cal file right after
+    # run_preproc_list, before the centroid correction, so the cached preprocessing products hold uncorrected
+    # coordinates. Use the same setting as for the 3D spline of the reference (ASDI mode) and for the BreadsPSF /
+    # centroid fits, so that the data and the models are in the same coordinate frame. The pickled combined object gets
+    # the suffix _slicedist when the correction is applied, so that an uncorrected pickle is not reused.
     # threshold_badpix: threshold of the bad pixel identification (compute_advanced_badpix, or compute_starsubtraction
     # in the 1dspline modes), in units of the median absolute deviation of the residuals (default 10). The bad pixels
     # are cached in the _starsub file of each cal file, and an existing cache file is reloaded whatever the threshold.
@@ -2666,6 +2709,8 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
         pickle_suffix = "_" + suffix + "_ifu_regwvs"
     else:
         pickle_suffix = "_" + suffix + "_sky_regwvs"
+    if slice_distortion is not None and slice_distortion is not False:
+        pickle_suffix = pickle_suffix + "_slicedist"
     pickle_filename = os.path.join(utils_dir, splitbasename[0] + "_" + splitbasename[1] + "_" + splitbasename[
         3] + pickle_suffix + ".pkl")
 
@@ -2703,6 +2748,9 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                                                      "combined_contnorm_filename": combined_contnorm_spec_filename}]
             preproc_task_list.append(_task)
             dataobj.run_preproc_list(save_utils=True, load_utils=True, preproc_task_list=preproc_task_list)
+            # slice distortion (optional), on the preprocessed (cached, uncorrected) coordinates, before the recentering
+            if slice_distortion:
+                dataobj.apply_slice_distortion(distortion_filename=slice_distortion)
 
             # Recenter the coordinates with a single centroid file for all frames, or with the per-frame centroid files, if any
             if coords_filename is not None:
