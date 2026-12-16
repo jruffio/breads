@@ -565,10 +565,12 @@ def _chi2_charge_transfer_col(paras, data_col, bad_pixels_col, new_model_col, ta
 
 def _task_charge_transfer_nirspec_col(_args):
     data_col, bkg_bad_pixels_col, new_model_col,noise_ratio = _args
+    # Columns not fitted: no charge transfer, parameters [cutoff, power] = 0 (the same (model, paras) pair as a fitted
+    # column, so the serial loop of fit_charge_transfer_nirspec can unpack it; the pool loop gave these values already)
     if noise_ratio <0.8:
-        return np.zeros(np.shape(data_col))
+        return np.zeros(np.shape(data_col)), [0., 0.]
     if np.nansum(new_model_col) == 0 or np.nansum(bkg_bad_pixels_col) == 0:
-        return np.zeros(np.shape(data_col))
+        return np.zeros(np.shape(data_col)), [0., 0.]
     tau = None  # No exponential decay term
     cutoff0 = np.min([2000,np.nanmax(new_model_col)/2.,10*np.nanmax(np.abs(data_col*bkg_bad_pixels_col))])
     # print(cutoff0,[2000,np.nanmax(new_model_col)/2.,10*np.nanmax(np.abs(data_col*bkg_bad_pixels_col))])
