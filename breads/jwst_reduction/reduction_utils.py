@@ -3468,11 +3468,20 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
                     use_stpsf=False, use_breadspsf=True,
                     ifucoords=False,
                      scale_noise=True,
-                     flatfield = None,subtract_map=None, threshold_badpix=10, return_fm=False):
+                     flatfield = None,subtract_map=None, threshold_badpix=10, return_fm=False,
+                     slice_distortion=None):
     # threshold_badpix: outlier threshold of the bad pixel identification (compute_advanced_badpix, cached in the
     # star subtraction file of each cal file; move that file aside to recompute it with another threshold).
     # return_fm: if True, skip the grid search and return (dataobj, fm_func, fm_paras) of the first cal file, set up
     # exactly as for the S/N map, e.g. to look at the forward model fit at one position with breads.fit.fitfm.
+    # slice_distortion: None, True, str or dict. Correction of the NIRSpec slice distortion
+    # (JWSTNirspec_cal.apply_slice_distortion), as in cube_extraction. None (default): no correction. True: the default
+    # file of the grating and detector in $BREADS_DATA/NIRSpec_slice_distortion. A file name, or a dict
+    # {"nrs1": file, "nrs2": file}: that file. It is applied right after run_preproc_list, before the centroid
+    # correction (coords_filename / coords_filename_filter), so use the same setting as for the centroid fits: the
+    # centroid offsets are only valid in the coordinate frame they were measured in. The file applied is recorded in
+    # the BREADS header (SLICDIST) of each output; an existing output made with the other setting is not reused (error),
+    # so give a different suffix or overwrite=True.
 
     if not os.path.exists(utils_dir):
         os.makedirs(utils_dir)
@@ -3515,7 +3524,12 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
                 y_vec = hdulist['y_vec'].data
                 rv_vec = hdulist['rv_vec'].data
                 wv_nodes = Spline1D.from_hdulist(hdulist) # nodes and spline basis
-                _breads_header = hdulist['BREADS'].data
+                _breads_header = hdulist['BREADS'].header  # (was .data, i.e. None: the combined file lost it)
+                _cached_slicedist = "SLICDIST" in hdulist['BREADS'].header
+            if _cached_slicedist != bool(slice_distortion):
+                raise ValueError(f"{grid_search_output_filename} was computed "
+                                 f"{'with' if _cached_slicedist else 'without'} the slice distortion correction, but "
+                                 f"slice_distortion={slice_distortion!r}; use another suffix or overwrite=True.")
 
                 # from scipy.ndimage import generic_filter
                 # log_prob[0,:,:] = generic_filter(log_prob[0,:,:], np.nanmedian, size=3)
@@ -3575,6 +3589,10 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
         combined_fluxes = hdulist["COM_FLUXES"].data
         hdulist.close()
         dataobj.star_func = interp1d(new_wavelengths, combined_fluxes, kind="linear", bounds_error=False, fill_value=1)
+
+        # slice distortion (optional), on the preprocessed (cached, uncorrected) coordinates, before the recentering
+        if slice_distortion:
+            dataobj.apply_slice_distortion(distortion_filename=slice_distortion)
         # plt.plot(new_wavelengths, combined_fluxes)
         # plt.show()
 
