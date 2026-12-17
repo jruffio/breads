@@ -801,6 +801,16 @@ def select_simbad_server(timeout=10, verbose=True, n_rounds=10, wait_s=30):
                           f"({n_rounds} rounds, {wait_s} s apart).")
 
 
+def _read_simbad_cache(cache_filename, targetname, reason):
+    """Read the SIMBAD values of a target saved by propagate_coordinates_at_epoch, with a warning giving the reason."""
+    import json
+    with open(cache_filename) as f:
+        cached = json.load(f)
+    print(f"WARNING: {reason}; using the SIMBAD values of {targetname} saved in {cache_filename} "
+          f"(retrieved {cached['retrieved']})")
+    return cached["ra"], cached["dec"], cached["pmra"], cached["pmdec"], cached["plx_value"]
+
+
 def propagate_coordinates_at_epoch(targetname, date, verbose=True):
     """Get coordinates at an epoch for some target, taking into account proper motions.
 
@@ -840,43 +850,50 @@ def propagate_coordinates_at_epoch(targetname, date, verbose=True):
     except ConnectionError:
         if not os.path.exists(cache_filename):
             raise
-        with open(cache_filename) as f:
-            cached = json.load(f)
-        print(f"WARNING: no SIMBAD mirror available; using the SIMBAD values of {targetname} saved in {cache_filename} "
-              f"(retrieved {cached['retrieved']})")
-        ra, dec, pm_ra, pm_dec, plx = cached["ra"], cached["dec"], cached["pmra"], cached["pmdec"], cached["plx_value"]
+        ra, dec, pm_ra, pm_dec, plx = _read_simbad_cache(cache_filename, targetname, "no SIMBAD mirror available")
     else:
-        # Configure Simbad query to retrieve some extra fields
-        Simbad.add_votable_fields("ra")  # Retrieve proper motion in RA
-        Simbad.add_votable_fields("dec")  # Retrieve proper motion in RA
-        Simbad.add_votable_fields("pmra")  # Retrieve proper motion in RA
-        Simbad.add_votable_fields("pmdec")  # Retrieve proper motion in Dec.
-        Simbad.add_votable_fields("plx_value")  # Retrieve parallax
-
-        if verbose:
-            print(f"Retrieving SIMBAD coordinates for {targetname}")
-
-        result_table = Simbad.query_object(targetname)
-
-        if result_table is None:
-            raise ValueError(f"{targetname} not found in SIMBAD database. Try with another target name recognized by SIMBAD.")
-
-        # Get the coordinates and proper motion from the result table
-        ra = float(result_table["ra"][0])
-        dec = float(result_table["dec"][0])
-        pm_ra = float(result_table["pmra"][0])
-        pm_dec = float(result_table["pmdec"][0])
-        plx = float(result_table["plx_value"][0])
+        # A mirror can report itself available and still refuse the query (e.g. pyvo DALQueryError "TAP service too
+        # busy", 2026-12-16). Fall back to the cache for any failure of the query itself, but not when the target is
+        # unknown to SIMBAD.
         try:
-            os.makedirs(os.path.dirname(cache_filename), exist_ok=True)
-            tmp_filename = cache_filename + f".tmp{os.getpid()}"
-            with open(tmp_filename, "w") as f:
-                json.dump({"target": targetname, "ra": ra, "dec": dec, "pmra": pm_ra, "pmdec": pm_dec,
-                           "plx_value": plx, "server": Simbad.server,
-                           "retrieved": astropy.time.Time.now().isot}, f, indent=1)
-            os.replace(tmp_filename, cache_filename)  # atomic: parallel workers never read a partial file
-        except OSError as error:
-            print(f"WARNING: could not save the SIMBAD values of {targetname} in {cache_filename}: {error}")
+            # Configure Simbad query to retrieve some extra fields
+            Simbad.add_votable_fields("ra")  # Retrieve proper motion in RA
+            Simbad.add_votable_fields("dec")  # Retrieve proper motion in RA
+            Simbad.add_votable_fields("pmra")  # Retrieve proper motion in RA
+            Simbad.add_votable_fields("pmdec")  # Retrieve proper motion in Dec.
+            Simbad.add_votable_fields("plx_value")  # Retrieve parallax
+
+            if verbose:
+                print(f"Retrieving SIMBAD coordinates for {targetname}")
+
+            result_table = Simbad.query_object(targetname)
+        except Exception as error:
+            if not os.path.exists(cache_filename):
+                raise
+            result_table = None
+            ra, dec, pm_ra, pm_dec, plx = _read_simbad_cache(
+                cache_filename, targetname, f"the SIMBAD query failed ({type(error).__name__}: {error})")
+        else:
+            if result_table is None:
+                raise ValueError(f"{targetname} not found in SIMBAD database. Try with another target name recognized by SIMBAD.")
+
+        if result_table is not None:
+            # Get the coordinates and proper motion from the result table
+            ra = float(result_table["ra"][0])
+            dec = float(result_table["dec"][0])
+            pm_ra = float(result_table["pmra"][0])
+            pm_dec = float(result_table["pmdec"][0])
+            plx = float(result_table["plx_value"][0])
+            try:
+                os.makedirs(os.path.dirname(cache_filename), exist_ok=True)
+                tmp_filename = cache_filename + f".tmp{os.getpid()}"
+                with open(tmp_filename, "w") as f:
+                    json.dump({"target": targetname, "ra": ra, "dec": dec, "pmra": pm_ra, "pmdec": pm_dec,
+                               "plx_value": plx, "server": Simbad.server,
+                               "retrieved": astropy.time.Time.now().isot}, f, indent=1)
+                os.replace(tmp_filename, cache_filename)  # atomic: parallel workers never read a partial file
+            except OSError as error:
+                print(f"WARNING: could not save the SIMBAD values of {targetname} in {cache_filename}: {error}")
 
     # Create a SkyCoord object with the coordinates and proper motion
     target_coord_j2000 = astropy.coordinates.SkyCoord(ra, dec, unit=(u.deg, u.deg),
