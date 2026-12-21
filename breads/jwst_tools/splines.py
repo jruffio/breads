@@ -707,7 +707,8 @@ def fit_3dspline(dataobj, spline3d,
           all the pixels of the data for every stamp;
         - Catmull-Rom basis: sparse design matrices (each sample depends on 64 of the parameters of its stamp), as for
           the B-spline bases;
-        - only the part of the priors used by each stamp is sent to it.
+        - only the part of the priors used by each stamp is sent to it;
+        - no transparent huge pages for the numpy arrays of the stamps (see _set_numpy_madvise_hugepage).
         The cardinal basis has no local support, so its design matrices stay dense.
 
     If spline3d.flux_wv_power is not 0, the spline is fitted to data * (wavelengths / WV_REF)**flux_wv_power (noise
@@ -820,14 +821,20 @@ def fit_3dspline(dataobj, spline3d,
         _tpool_init_3dspline(*_init_args)
 
         print("\tPerforming serial fit_3dspline...")
-        for args_tuple in args_list:
-            _task_fit_3dspline(args_tuple)
+        # fast: no transparent huge pages for the numpy arrays of the stamps (see _set_numpy_madvise_hugepage)
+        previous_hugepage = _set_numpy_madvise_hugepage(False) if fast else None
+        try:
+            for args_tuple in args_list:
+                _task_fit_3dspline(args_tuple)
+        finally:
+            if previous_hugepage is not None:
+                _set_numpy_madvise_hugepage(previous_hugepage)
     else:
 
         ctx = mp.get_context("spawn")  # avoids unsafe fork after OpenMP init
         tpool = ctx.Pool(
             processes=max_cores,
-            initializer=_tpool_init_3dspline,
+            initializer=_tpool_init_3dspline_no_hugepage if fast else _tpool_init_3dspline,
             initargs=_init_args,
             maxtasksperchild=50
         )
@@ -1468,6 +1475,34 @@ def _tpool_init_3dspline(
     shared_spline3d_paras_shape = spline3d_paras_shape
     shared_spline3d_paras_err = spline3d_paras_err
     shared_spline3d_merr_paras = spline3d_merr_paras
+
+
+def _set_numpy_madvise_hugepage(enabled):
+    """
+    Turn on or off the transparent huge pages that numpy requests (madvise) for its large arrays, in this process (the
+    same as setting the environment variable NUMPY_MADVISE_HUGEPAGE before importing numpy). Returns the previous
+    setting, or None if this numpy version does not have the switch.
+
+    Why: the stamps of the 3D spline fit allocate and free large temporary arrays. On a server whose kernel
+    compacts memory on demand for huge pages (transparent_hugepage/defrag = madvise), getting these pages can take
+    more time than the computation itself (system CPU time), and much more with several processes. Only the speed is
+    affected, not the results.
+    """
+    try:
+        from numpy._core.multiarray import _set_madvise_hugepage
+    except ImportError:
+        try:
+            from numpy.core.multiarray import _set_madvise_hugepage
+        except ImportError:
+            return None
+    return _set_madvise_hugepage(bool(enabled))
+
+
+def _tpool_init_3dspline_no_hugepage(*args):
+    """_tpool_init_3dspline, and no transparent huge pages for numpy arrays in the worker (fit_3dspline with fast=True,
+    see _set_numpy_madvise_hugepage)."""
+    _set_numpy_madvise_hugepage(False)
+    _tpool_init_3dspline(*args)
 
 
 _CTYPES_TO_NP = {

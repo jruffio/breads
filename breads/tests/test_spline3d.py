@@ -714,3 +714,19 @@ def test_prune_modes_sparse_matches_dense():
             M_sparse = sp.design_matrix_sparse(stamp, sx[ext], sy[ext], w[ext])
             np.testing.assert_array_equal(M_sparse.toarray(), M)
             np.testing.assert_array_equal(sp.prune_modes(stamp, M_sparse, M_sparse), sp.prune_modes(stamp, M, M))
+
+
+def test_fit_3dspline_fast_parallel():
+    """fit_3dspline(fast=True) with a pool of processes gives the same results as the original serial fit."""
+    dataobj = _FakeIFU(ny=60, nx=300)
+    sp = Spline3D(np.linspace(4.0, 5.0, 4), np.arange(-0.4, 0.4001, 0.05), np.arange(-0.4, 0.4001, 0.05),
+                  basis="catmull_rom", stamp_size=(0.3, 0.3))
+    model0, _, bp0, _, paras0, err0, _ = fit_3dspline(dataobj, sp, threshold=100, max_cores=1)
+    model1, _, bp1, _, paras1, err1, _ = fit_3dspline(dataobj, sp, threshold=100, max_cores=2, fast=True)
+    np.testing.assert_array_equal(np.isfinite(bp0), np.isfinite(bp1))
+    np.testing.assert_array_equal(np.isfinite(paras0), np.isfinite(paras1))
+    good = np.isfinite(model0)
+    np.testing.assert_allclose(model1[good], model0[good], rtol=0, atol=1e-5 * np.nanmax(np.abs(model0)))
+    fitted = np.isfinite(paras0)
+    np.testing.assert_allclose(paras1[fitted], paras0[fitted], rtol=0, atol=1e-5 * np.nanmax(np.abs(paras0)))
+    np.testing.assert_allclose(err1[fitted], err0[fitted], rtol=1e-4)
