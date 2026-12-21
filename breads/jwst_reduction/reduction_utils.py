@@ -3418,11 +3418,14 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
                     use_stpsf=False, use_breadspsf=True,
                     ifucoords=False,
                      scale_noise=True,
-                     flatfield = None,subtract_map=None, threshold_badpix=10, return_fm=False):
+                     flatfield = None,subtract_map=None, threshold_badpix=10, return_fm=False, slice_distortion=None):
     # threshold_badpix: outlier threshold of the bad pixel identification (compute_advanced_badpix, cached in the
     # star subtraction file of each cal file; move that file aside to recompute it with another threshold).
     # return_fm: if True, skip the grid search and return (dataobj, fm_func, fm_paras) of the first cal file, set up
     # exactly as for the S/N map, e.g. to look at the forward model fit at one position with breads.fit.fitfm.
+    # slice_distortion: None (default, no correction), True (default file of the grating and detector in
+    # $BREADS_DATA/NIRSpec_slice_distortion), a file name, or a dict {detector: file name}. Applied to the coordinates
+    # of each cal file after its preprocessing and before the centroid correction (JWSTNirspec_cal.apply_slice_distortion).
 
     if not os.path.exists(utils_dir):
         os.makedirs(utils_dir)
@@ -3527,6 +3530,10 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
         dataobj.star_func = interp1d(new_wavelengths, combined_fluxes, kind="linear", bounds_error=False, fill_value=1)
         # plt.plot(new_wavelengths, combined_fluxes)
         # plt.show()
+
+        # slice distortion (optional), on the preprocessed (cached, uncorrected) coordinates, before the centroid
+        if slice_distortion:
+            dataobj.apply_slice_distortion(distortion_filename=slice_distortion)
 
         if coords_filename is not None:
             dataobj.apply_coords_offset(coords_filename = coords_filename)
