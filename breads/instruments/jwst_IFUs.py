@@ -1605,7 +1605,8 @@ class JWST_IFUs(ABC):
 
     def compute_starspectrum_contnorm_3dspline(self,  save_utils=False,max_cores=1,
                                                spec_R_sampling=None, threshold_badpix=100,
-                                               spline3d=None, save_plots=True, prior3d=None, prior3d_kwargs=None):
+                                               spline3d=None, save_plots=True, prior3d=None, prior3d_kwargs=None,
+                                               fast=False):
         """ Compute star spectrum continuum normalized by 3d spline
 
         Parameters
@@ -1635,6 +1636,9 @@ class JWST_IFUs(ABC):
             The possible settings are the keyword arguments of breads.jwst_tools.splines.radial_prior_3dspline (see
             its docstring for the full list and the defaults), e.g. annulus_width (arcsec, the spaxel size, default
             0.1), radial_nsigma (default 5), prior_nsigma (default 10), faint_fraction (default 0.1).
+        fast : bool
+            Faster implementation of the 3D spline fit, same results up to the rounding errors (see
+            breads.jwst_tools.splines.fit_3dspline). Default False (original implementation).
 
         Returns
         -------
@@ -1682,7 +1686,8 @@ class JWST_IFUs(ABC):
 
         spline_cont0, _, new_badpixs, residuals, spline3d_paras_np,spline3d_paras_err_np,spline3d_merr_paras_np = fit_3dspline(self, spline3d,
                                                             reg_mean_map=reg_mean_map_init, reg_std_map=reg_std_map_init,
-                                                            max_cores=max_cores,threshold=threshold_badpix)
+                                                            max_cores=max_cores,threshold=threshold_badpix,
+                                                            fast=fast)
 
 
         continuum = copy(spline_cont0)
@@ -1835,7 +1840,7 @@ class JWST_IFUs(ABC):
                                          threshold_badpix=10,save_plots=True,iterative=False,
                                          only_identify_badpix = False,
                                          combined_contnorm_filename = None, prior3d=None, prior_nsigma=10,
-                                         faint_fraction=0.1):
+                                         faint_fraction=0.1, fast=False):
         """
         Subtract the star from the data with a 3D spline model (spline times the continuum normalized stellar
         spectrum). The 3D spline basis (Spline3D) is read from the continuum normalization file
@@ -1853,6 +1858,9 @@ class JWST_IFUs(ABC):
         faint_fraction : float
             Only used if prior3d="contnorm" and the noise floor is not in the continuum normalization file: fraction of
             the faintest good pixels used to compute the noise floor (default 0.1).
+        fast : bool
+            Faster implementation of the 3D spline fit, same results up to the rounding errors (see
+            breads.jwst_tools.splines.fit_3dspline). Default False (original implementation).
 
         Returns
         -------
@@ -1937,7 +1945,7 @@ class JWST_IFUs(ABC):
         for k in range(N_iter):
             _out = fit_3dspline(self, spline3d, stellar_features=stellar_features,
                                 reg_mean_map=reg_mean_map_init, reg_std_map=reg_std_map_init,
-                                max_cores=max_cores,threshold=threshold_badpix)
+                                max_cores=max_cores,threshold=threshold_badpix, fast=fast)
             spline_cont0, _, new_badpixs, subtracted_im, spline3d_paras_np, spline3d_paras_err_np, spline3d_merr_paras_np = _out
             self.bad_pixels = self.bad_pixels * new_badpixs
 

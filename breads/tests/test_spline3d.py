@@ -653,3 +653,64 @@ def test_extrapolate_3dspline_edge_paras_two_detectors():
     with pytest.raises(ValueError):  # errors of the other detector missing
         extrapolate_3dspline_edge_paras(wv1, corrupted1, errors1, None, [-1], other_wv_positions=wv2,
                                         other_paras=corrupted2)
+
+
+@pytest.mark.parametrize("basis", ["cardinal", "bspline", "catmull_rom"])
+@pytest.mark.parametrize("with_prior", [False, True])
+def test_fit_3dspline_fast_same_results(basis, with_prior):
+    """fit_3dspline(fast=True) (pixels of the stamps selected once, sparse Catmull-Rom design matrices, priors cut per
+    stamp) gives the same results as the original implementation, up to the rounding errors: same fitted parameters
+    (NaN pattern included), same model and same bad pixels, on a simulated PSF with bad pixels, a stellar spectrum and
+    edge stamps without data."""
+    dataobj = _FakeIFU(ny=120, nx=300)
+    rng = np.random.default_rng(3)
+    dataobj.noise = 0.5 + 0.1 * rng.random(dataobj.data.shape)
+    dataobj.data = dataobj.model + dataobj.noise * rng.normal(size=dataobj.data.shape)
+    dataobj.bad_pixels[rng.random(dataobj.data.shape) < 0.01] = np.nan
+    dataobj.data[rng.random(dataobj.data.shape) < 0.002] += 1e3  # outliers, flagged by the fit
+    stellar_features = (1 + 0.1 * np.sin(20 * dataobj.wavelengths)).astype(np.float32)
+    sp = Spline3D(np.linspace(4.0, 5.0, 4), np.arange(-0.6, 0.6001, 0.05), np.arange(-0.6, 0.6001, 0.05),
+                  basis=basis, stamp_size=(0.3, 0.3))
+    reg_mean, reg_std = None, None
+    if with_prior:
+        sx = dataobj.ifux * 4.5 / dataobj.wavelengths
+        sy = dataobj.ifuy * 4.5 / dataobj.wavelengths
+        reg_mean, reg_std, _ = radial_prior_3dspline(sp, sx, sy, dataobj.wavelengths, dataobj.data, dataobj.noise,
+                                                     dataobj.bad_pixels, annulus_width=0.05)
+    outs = []
+    for fast in [False, True]:
+        outs.append(fit_3dspline(dataobj, sp, stellar_features=stellar_features, threshold=10, max_cores=1,
+                                 reg_mean_map=reg_mean, reg_std_map=reg_std, fast=fast))
+    (model0, _, bp0, res0, paras0, err0, merr0), (model1, _, bp1, res1, paras1, err1, merr1) = outs
+    np.testing.assert_array_equal(np.isfinite(bp0), np.isfinite(bp1))
+    assert np.sum(~np.isfinite(bp0)) > np.sum(~np.isfinite(dataobj.bad_pixels))  # the outliers were flagged
+    np.testing.assert_array_equal(np.isfinite(paras0), np.isfinite(paras1))
+    np.testing.assert_array_equal(np.isfinite(model0), np.isfinite(model1))
+    good = np.isfinite(model0)
+    scale = np.nanmax(np.abs(model0))
+    np.testing.assert_allclose(model1[good], model0[good], rtol=0, atol=1e-5 * scale)
+    fitted = np.isfinite(paras0)
+    np.testing.assert_allclose(paras1[fitted], paras0[fitted], rtol=0, atol=1e-5 * np.nanmax(np.abs(paras0)))
+    np.testing.assert_allclose(err1[fitted], err0[fitted], rtol=1e-4)
+    np.testing.assert_allclose(merr1[fitted], merr0[fitted], rtol=1e-4)
+
+
+def test_prune_modes_sparse_matches_dense():
+    """Spline3D.prune_modes gives the same modes for a sparse model matrix as for the dense one (cardinal rules, used
+    by fit_3dspline(fast=True) for the Catmull-Rom basis)."""
+    from scipy import sparse
+    dataobj = _FakeIFU(ny=40, nx=200)
+    sx = (dataobj.ifux * 4.5 / dataobj.wavelengths).ravel()
+    sy = (dataobj.ifuy * 4.5 / dataobj.wavelengths).ravel()
+    w = dataobj.wavelengths.ravel()
+    for pruning in ["decorrelation", "historical"]:
+        sp = Spline3D(np.linspace(4.0, 5.0, 4), np.arange(-0.6, 0.6001, 0.05), np.arange(-0.6, 0.6001, 0.05),
+                      basis="catmull_rom", stamp_size=(0.3, 0.3), cardinal_pruning=pruning)
+        for stamp in sp.stamps():
+            ext = sp.stamp_extended_mask(stamp, sx, sy, w)
+            if np.sum(ext) < 3:
+                continue  # not fitted by fit_3dspline
+            M = sp.design_matrix(stamp, sx[ext], sy[ext], w[ext])
+            M_sparse = sp.design_matrix_sparse(stamp, sx[ext], sy[ext], w[ext])
+            np.testing.assert_array_equal(M_sparse.toarray(), M)
+            np.testing.assert_array_equal(sp.prune_modes(stamp, M_sparse, M_sparse), sp.prune_modes(stamp, M, M))

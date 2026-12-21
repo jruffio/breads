@@ -311,11 +311,22 @@ class Spline3D:
         i_w, v_w = _padded_nonzeros(M_spline_wvs)
         i_y, v_y = _padded_nonzeros(M_spline_y)
         i_x, v_x = _padded_nonzeros(M_spline_x)
+        n_cols = n_w * n_y * n_x
+        index_dtype = np.int32 if n_cols < np.iinfo(np.int32).max else np.int64
         cols = (i_w[:, :, None, None] * (n_y * n_x) + i_y[:, None, :, None] * n_x + i_x[:, None, None, :])
+        cols = cols.astype(index_dtype, copy=False).reshape(n_rows, -1)
         vals = (v_x[:, None, None, :] * v_y[:, None, :, None]) * v_w[:, :, None, None]  # same order as design_matrix
-        rows = np.broadcast_to(np.arange(n_rows)[:, None, None, None], cols.shape)
+        vals = vals.reshape(n_rows, -1)
         keep = vals != 0
-        return sparse.csr_matrix((vals[keep], (rows[keep], cols[keep])), shape=(n_rows, n_w * n_y * n_x))
+        # CSR arrays built directly (the non-zero elements of each row are already in increasing column order),
+        # rather than through a COO matrix of (row, column) pairs: same matrix, less time and memory
+        indptr = np.zeros(n_rows + 1, dtype=np.int64)
+        np.cumsum(np.count_nonzero(keep, axis=1), out=indptr[1:])
+        if indptr[-1] < np.iinfo(np.int32).max:
+            indptr = indptr.astype(np.int32)
+        M = sparse.csr_matrix((vals[keep], cols[keep], indptr), shape=(n_rows, n_cols))
+        M.has_sorted_indices = True
+        return M
 
     def stamp_mode_peaks(self, stamp):
         """
@@ -373,6 +384,10 @@ class Spline3D:
             M = M_3dspline
         if self.cardinal_pruning == "decorrelation":
             return self.prune_modes_decorrelation(M)
+        if sparse.issparse(M):
+            # same rule: no value above 1% of the maximum of M (the implicit zeros included in both maxima)
+            col_max = M.max(axis=0).toarray().ravel()
+            return ~(col_max > M.max() * 0.01)
         # same as np.nansum(M > threshold, axis=0) == 0 (NaN > threshold is False), ~35% faster
         return ~np.any(M > np.nanmax(M) * 0.01, axis=0)
 
@@ -394,7 +409,7 @@ class Spline3D:
 
         Parameters
         ----------
-        M : 2d array (N_samples x N_stamp_params)
+        M : 2d array or scipy sparse matrix (N_samples x N_stamp_params)
             Model matrix of the stamp at the fitted samples (e.g. design_matrix times the stellar spectrum).
         tol : float
             Minimum fraction of a column (in squared norm) that must not be explained by the columns already kept.
@@ -410,14 +425,22 @@ class Spline3D:
         removed = np.ones(n_params, dtype=bool)
         if M.shape[0] == 0:
             return removed
-        gram = np.dot(M.T, M)
+        if sparse.issparse(M):
+            from breads.fit import _sparse_gram
+            gram = _sparse_gram(M)  # dense M^T M of a sparse M (same values up to the rounding errors)
+        else:
+            gram = np.dot(M.T, M)
         norms = np.sqrt(np.clip(np.diag(gram), 0, None))
         sampled = np.where(norms > 0)[0]
         if sampled.size == 0:
             return removed
         gram_n = gram[np.ix_(sampled, sampled)] / np.outer(norms[sampled], norms[sampled])  # cross-correlations
 
-        # greedy Gram-Schmidt in the order of decreasing norm, with an incremental Cholesky factor L of the kept columns
+        # greedy Gram-Schmidt in the order of decreasing norm, with an incremental Cholesky factor L of the kept columns.
+        # The finiteness is checked once here rather than by every solve_triangular call (check_finite=False below):
+        # same results, ~3x faster for ~2000 modes.
+        if not np.all(np.isfinite(gram_n)):
+            raise ValueError("array must not contain infs or NaNs")
         order = np.argsort(-norms[sampled], kind="stable")
         kept = []
         L = np.zeros((sampled.size, sampled.size))
@@ -425,7 +448,7 @@ class Spline3D:
             if len(kept) == 0:
                 residual = 1.0
             else:
-                v = solve_triangular(L[:len(kept), :len(kept)], gram_n[kept, j], lower=True)
+                v = solve_triangular(L[:len(kept), :len(kept)], gram_n[kept, j], lower=True, check_finite=False)
                 residual = 1.0 - np.dot(v, v)
             if residual >= tol:
                 n = len(kept)
@@ -530,6 +553,14 @@ def _padded_nonzeros(M_1d):
     """Column indices and values of the non-zero elements of each row of a dense matrix, padded with zeros (values) to
     the largest number of non-zero elements per row. Returns (indices, values), both of shape (N_rows, K)."""
     nonzero = M_1d != 0
-    K = max(int(np.max(np.sum(nonzero, axis=1), initial=0)), 1)
-    indices = np.argsort(~nonzero, axis=1, kind="stable")[:, :K]
-    return indices, np.take_along_axis(M_1d, indices, axis=1) * np.take_along_axis(nonzero, indices, axis=1)
+    counts = np.count_nonzero(nonzero, axis=1)
+    K = max(int(np.max(counts, initial=0)), 1)
+    # position of each non-zero element within its row (np.nonzero lists them row by row, in increasing column order)
+    rows, cols = np.nonzero(nonzero)
+    row_starts = np.cumsum(counts) - counts
+    positions = np.arange(rows.size) - row_starts[rows]
+    indices = np.zeros((M_1d.shape[0], K), dtype=np.intp)
+    values = np.zeros((M_1d.shape[0], K), dtype=M_1d.dtype)
+    indices[rows, positions] = cols
+    values[rows, positions] = M_1d[rows, cols]
+    return indices, values

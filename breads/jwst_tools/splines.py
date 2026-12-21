@@ -377,7 +377,10 @@ def _task_fit_3dspline(paras):
 
     from breads.instruments import Instrument   # runtime import here to avoid circular import problem
 
-    stamp_ids, spline3d, threshold, reg_mean_map, reg_std_map, types_tuple = paras
+    stamp_ids, spline3d, threshold, reg_mean_map, reg_std_map, types_tuple = paras[:6]
+    # Optional (fit_3dspline with fast=True): candidate pixels of the stamp computed once in the parent process, sparse
+    # design matrix for the Catmull-Rom basis, and priors already cut to the parameters of the stamp
+    stamp_pixels, sparse_local_basis, presliced_priors = paras[6:9] if len(paras) > 6 else (None, False, False)
     mp_float_type, mp_bp_type = types_tuple
 
 
@@ -397,10 +400,17 @@ def _task_fit_3dspline(paras):
     k0,k1,k2,k3,l0,l1,l2,l3,m0,m1 = stamp_ids
     sw, sy, sx = spline3d.stamp_param_slices(stamp_ids)
 
-    extended_bool_map = spline3d.stamp_extended_mask(stamp_ids, scaled_x_np, scaled_y_np, wvs_np)
-    bool_map_from_bp = (np.isfinite(bp_np) * np.isfinite(data_np) * np.isfinite(noise_np) * (noise_np != 0)* \
-                        np.isfinite(wvs_np)* np.isfinite(stellar_features_np) * (data_np/noise_np > -10))
-    where_data_finite = np.where(extended_bool_map*bool_map_from_bp)
+    if stamp_pixels is None:
+        extended_bool_map = spline3d.stamp_extended_mask(stamp_ids, scaled_x_np, scaled_y_np, wvs_np)
+        bool_map_from_bp = (np.isfinite(bp_np) * np.isfinite(data_np) * np.isfinite(noise_np) * (noise_np != 0)* \
+                            np.isfinite(wvs_np)* np.isfinite(stellar_features_np) * (data_np/noise_np > -10))
+        where_data_finite = np.where(extended_bool_map*bool_map_from_bp)
+    else:
+        # Same pixels as above, without scanning the whole arrays: the parent process already selected the pixels of
+        # the extended stamp that pass the tests that cannot change during the fit (see _stamp_pixel_indices); only
+        # the bad pixels can change (flagged by other stamps), so they are checked again here.
+        still_good = np.isfinite(bp_np.reshape(-1)[stamp_pixels])
+        where_data_finite = np.unravel_index(stamp_pixels[still_good], bp_np.shape)
 
     N_pix_threshold = 3
     if np.size(where_data_finite[0]) < N_pix_threshold:
@@ -423,6 +433,22 @@ def _task_fit_3dspline(paras):
         M = M @ sparse.diags((~spline3d.prune_modes(stamp_ids, M_3dspline, M)).astype(M.dtype))
         M.eliminate_zeros()
         M = sparse.csr_matrix(M)
+    elif sparse_local_basis and spline3d.basis == "catmull_rom":
+        # Catmull-Rom: each sample only depends on 4 nodes per axis, i.e. 64 of the parameters of the stamp. Sparse
+        # design matrix with the same non-zero values as design_matrix, solved by fitfm through the normal equations
+        # (same maths as the dense matrix below, different rounding).
+        M_3dspline = spline3d.design_matrix_sparse(stamp_ids, _x, _y, _w)
+        # Each row times the stellar features of its sample (same values as the dense M below)
+        row_factors = np.repeat(stellar_features_np[where_data_finite].astype(M_3dspline.dtype),
+                                np.diff(M_3dspline.indptr))
+        M = sparse.csr_matrix((M_3dspline.data * row_factors, M_3dspline.indices, M_3dspline.indptr),
+                              shape=M_3dspline.shape)
+        del row_factors
+        # Deactivate the modes that are barely sampled (see Spline3D.prune_modes)
+        pruned = spline3d.prune_modes(stamp_ids, M_3dspline, M)
+        del M_3dspline
+        M.data[pruned[M.indices]] = 0
+        M.eliminate_zeros()
     else:
         M_3dspline = spline3d.design_matrix(stamp_ids, _x, _y, _w)
         M = M_3dspline * stellar_features_np[where_data_finite][:, None]
@@ -430,7 +456,9 @@ def _task_fit_3dspline(paras):
         # Deactivate the modes that are barely sampled (see Spline3D.prune_modes)
         M[:, spline3d.prune_modes(stamp_ids, M_3dspline, M)] = 0
 
-    if reg_mean_map is not None and reg_std_map is not None:
+    if presliced_priors:
+        d_reg, s_reg = reg_mean_map, reg_std_map  # already the parameters of this stamp, flattened (or None)
+    elif reg_mean_map is not None and reg_std_map is not None:
         d_reg, s_reg = np.ravel(reg_mean_map[sw, sy, sx]), np.ravel(reg_std_map[sw, sy, sx])
     else:
         d_reg, s_reg = None, None
@@ -471,6 +499,50 @@ def _task_fit_3dspline(paras):
     bp_np[combined_idx] = np.nan
 
     return
+
+
+def _stamp_pixel_indices(spline3d, stamp_list, data, noise, wvs, scaled_x, scaled_y, bad_pixels, stellar_features):
+    """
+    Select, once for all the stamps, the pixels that each stamp fits (used by fit_3dspline with fast=True).
+
+    Without it, every stamp tests all the pixels of the data (several full-size masks per stamp), which dominates the
+    time and the memory of the fit of a large stack of exposures. The tests are the same as in _task_fit_3dspline:
+    inside the extended stamp, and good pixel (finite bad pixel map, data, noise, wavelength and stellar features,
+    non-zero noise, data / noise > -10). Only the bad pixel map can change during the fit (pixels flagged by other
+    stamps), so _task_fit_3dspline tests it again on these pixels.
+
+    Returns
+    -------
+    list of 1d integer arrays, one per stamp: flat indices of its pixels, in increasing order (the order of np.where in
+    _task_fit_3dspline, so the samples of each stamp are in the same order as without this selection).
+    """
+    wv_nodes = spline3d.wv_nodes
+    w = wvs.reshape(-1)
+    good = (np.isfinite(bad_pixels.reshape(-1)) & np.isfinite(data.reshape(-1)) & np.isfinite(noise.reshape(-1)) &
+            (noise.reshape(-1) != 0) & np.isfinite(w) & np.isfinite(stellar_features.reshape(-1)))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        good &= data.reshape(-1) / noise.reshape(-1) > -10
+    good &= (w > np.min(wv_nodes)) & (w < np.max(wv_nodes))  # wavelength test of Spline3D.stamp_extended_mask
+    candidates = np.flatnonzero(good)
+    del good
+    if candidates.size == 0 or candidates[-1] < np.iinfo(np.int32).max:
+        candidates = candidates.astype(np.int32)  # half the memory
+    x = scaled_x.reshape(-1)[candidates]
+    y = scaled_y.reshape(-1)[candidates]
+    x_nodes, y_nodes = spline3d.x_nodes, spline3d.y_nodes
+
+    # Same spatial tests as Spline3D.stamp_extended_mask, first along x for each column of stamps, then along y
+    pixels = [None] * len(stamp_list)
+    columns = {}
+    for i, stamp in enumerate(stamp_list):
+        columns.setdefault((stamp[0], stamp[3]), []).append(i)
+    for (k0, k3), stamp_ids in columns.items():
+        in_column = np.flatnonzero((x > x_nodes[k0]) & (x < x_nodes[k3]))
+        y_column = y[in_column]
+        for i in stamp_ids:
+            l0, l3 = stamp_list[i][4], stamp_list[i][7]
+            pixels[i] = candidates[in_column[(y_column > y_nodes[l0]) & (y_column < y_nodes[l3])]]
+    return pixels
 
 
 def radial_prior_3dspline(spline3d, x, y, wavelengths, data, noise, bad_pixels, annulus_width=0.1, radial_nsigma=5,
@@ -610,7 +682,7 @@ def radial_prior_3dspline(spline3d, x, y, wavelengths, data, noise, bad_pixels, 
 def fit_3dspline(dataobj, spline3d,
                  stellar_features=None,
                  threshold=10, reg_mean_map=None, reg_std_map=None,
-                 max_cores = 1):
+                 max_cores = 1, fast=False):
     """
     Fit a 3D spline (x, y, wavelength) to the point cloud of an IFU data object, stamp by stamp.
 
@@ -628,6 +700,15 @@ def fit_3dspline(dataobj, spline3d,
         Optional Gaussian priors on the spline parameters.
     max_cores : int
         Number of processes.
+    fast : bool
+        False (default): original implementation. True: faster implementation, with the same results up to the
+        rounding errors:
+        - the pixels of each stamp are selected once in the parent process (_stamp_pixel_indices) instead of testing
+          all the pixels of the data for every stamp;
+        - Catmull-Rom basis: sparse design matrices (each sample depends on 64 of the parameters of its stamp), as for
+          the B-spline bases;
+        - only the part of the priors used by each stamp is sent to it.
+        The cardinal basis has no local support, so its design matrices stay dense.
 
     If spline3d.flux_wv_power is not 0, the spline is fitted to data * (wavelengths / WV_REF)**flux_wv_power (noise
     scaled the same way; see breads.jwst_tools.spline3d): the parameters (and the priors reg_mean_map, reg_std_map)
@@ -719,7 +800,21 @@ def fit_3dspline(dataobj, spline3d,
     )
 
     # The data, noise, stellar features etc. are in shared memory; only small objects are passed to each task.
-    args_list = [(stamp_ids, spline3d, threshold, reg_mean_map, reg_std_map, types_tuple) for stamp_ids in stamp_list]
+    if not fast:
+        args_list = [(stamp_ids, spline3d, threshold, reg_mean_map, reg_std_map, types_tuple)
+                     for stamp_ids in stamp_list]
+    else:
+        stamp_pixels = _stamp_pixel_indices(spline3d, stamp_list, data_np, noise_np, wvs_np, scaled_x_np, scaled_y_np,
+                                            bp_np, stellar_features_np)
+        args_list = []
+        for stamp_ids, pixels in zip(stamp_list, stamp_pixels):
+            if reg_mean_map is not None and reg_std_map is not None:
+                sw, sy, sx = spline3d.stamp_param_slices(stamp_ids)
+                d_reg, s_reg = np.ravel(reg_mean_map[sw, sy, sx]), np.ravel(reg_std_map[sw, sy, sx])
+            else:
+                d_reg, s_reg = None, None
+            args_list.append((stamp_ids, spline3d, threshold, d_reg, s_reg, types_tuple, pixels, True, True))
+        del stamp_pixels
 
     if max_cores <= 1:
         _tpool_init_3dspline(*_init_args)
