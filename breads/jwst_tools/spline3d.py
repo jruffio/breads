@@ -340,7 +340,7 @@ class Spline3D:
                  self._local_axis(self.x, k0, k3).mode_peaks[None, None, :])
         return peaks.ravel()
 
-    def prune_modes(self, stamp, M_3dspline, M=None):
+    def prune_modes(self, stamp, M_3dspline, M=None, blocked=False):
         """
         Decide which parameters of a stamp should not be fitted, because the data cannot constrain them.
 
@@ -365,6 +365,8 @@ class Spline3D:
         M : 2d array or None
             Model matrix that is actually fitted (e.g. M_3dspline times the stellar spectrum). Used by the cardinal
             rules. Default is M_3dspline.
+        blocked : bool
+            Decorrelation rule only: see prune_modes_decorrelation (default False, the original computation).
 
         Returns
         -------
@@ -383,7 +385,7 @@ class Spline3D:
         if M is None:
             M = M_3dspline
         if self.cardinal_pruning == "decorrelation":
-            return self.prune_modes_decorrelation(M)
+            return self.prune_modes_decorrelation(M, blocked=blocked)
         if sparse.issparse(M):
             # same rule: no value above 1% of the maximum of M (the implicit zeros included in both maxima)
             col_max = M.max(axis=0).toarray().ravel()
@@ -392,7 +394,7 @@ class Spline3D:
         return ~np.any(M > np.nanmax(M) * 0.01, axis=0)
 
     @staticmethod
-    def prune_modes_decorrelation(M, tol=DEFAULT_DECORRELATION_TOL):
+    def prune_modes_decorrelation(M, tol=DEFAULT_DECORRELATION_TOL, blocked=False):
         """
         Find the modes (columns of M) that are redundant with the other modes over the samples, so that they are not
         fitted (see prune_modes).
@@ -413,6 +415,10 @@ class Spline3D:
             Model matrix of the stamp at the fitted samples (e.g. design_matrix times the stellar spectrum).
         tol : float
             Minimum fraction of a column (in squared norm) that must not be explained by the columns already kept.
+        blocked : bool
+            False (default): the original loop, one triangular solve per column. True: the same greedy selection
+            computed as a Cholesky factorization by blocks of columns that skips the rejected columns (see
+            _greedy_decorrelation_blocked): same maths, different rounding errors, ~10x faster for ~2000 modes.
 
         Returns
         -------
@@ -442,6 +448,10 @@ class Spline3D:
         if not np.all(np.isfinite(gram_n)):
             raise ValueError("array must not contain infs or NaNs")
         order = np.argsort(-norms[sampled], kind="stable")
+        if blocked:
+            kept = order[_greedy_decorrelation_blocked(gram_n[np.ix_(order, order)], tol)]
+            removed[sampled[kept]] = False
+            return removed
         kept = []
         L = np.zeros((sampled.size, sampled.size))
         for j in order:
@@ -547,6 +557,42 @@ class Spline3D:
                 f"stamp_size={self.stamp_size}, N_overlap_nodes={self.N_overlap_nodes}"
                 + (f", crop_threshold={self.crop_threshold}" if self.is_bspline else f", cardinal_pruning='{self.cardinal_pruning}'")
                 + (f", flux_wv_power={self.flux_wv_power})" if self.flux_wv_power != 0 else ")"))
+
+
+def _greedy_decorrelation_blocked(gram_n, tol, block=64):
+    """
+    Greedy selection of Spline3D.prune_modes_decorrelation, computed by blocks.
+
+    The columns are taken in the order of gram_n (normalized Gram matrix, already sorted in the order of the
+    selection). Column j is kept if the fraction of it not explained by the columns kept before it is at least tol. That
+    fraction is the pivot of a Cholesky factorization of gram_n restricted to the kept columns and j (the Schur
+    complement of j), so the selection is a Cholesky factorization in which the columns with a pivot below tol are
+    skipped. Here it is right-looking by blocks of columns: inside a block, each column is updated by the columns kept
+    earlier in the block; at the end of a block, the rest of the matrix is updated at once (one matrix product). The
+    original loop (one triangular solve per column) does ~n^3/3 operations in n separate small steps; this one does
+    the same work mostly in matrix products. Same maths, different rounding errors.
+
+    Returns the indices (in the order of gram_n) of the kept columns.
+    """
+    n = gram_n.shape[0]
+    S = np.array(gram_n, dtype=float, order="F")  # lower part: Schur complements, updated block by block
+    S[np.diag_indices(n)] = 1.0  # the normalized diagonal is 1 by definition (the original loop uses 1.0)
+    keep = np.zeros(n, dtype=bool)
+    for b0 in range(0, n, block):
+        b1 = min(b0 + block, n)
+        Lb = np.zeros((n - b0, b1 - b0))  # factor columns of the kept columns of this block (rows b0..n-1)
+        k = 0
+        for j in range(b0, b1):
+            col = S[j:, j] - np.dot(Lb[j - b0:, :k], Lb[j - b0, :k]) if k > 0 else S[j:, j].copy()
+            residual = col[0]
+            if residual >= tol:
+                Lb[j - b0:, k] = col / np.sqrt(residual)
+                keep[j] = True
+                k += 1
+        if k > 0 and b1 < n:
+            W = Lb[b1 - b0:, :k]
+            S[b1:, b1:] -= np.dot(W, W.T)
+    return np.flatnonzero(keep)
 
 
 def _padded_nonzeros(M_1d):

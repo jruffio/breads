@@ -446,7 +446,7 @@ def _task_fit_3dspline(paras):
                               shape=M_3dspline.shape)
         del row_factors
         # Deactivate the modes that are barely sampled (see Spline3D.prune_modes)
-        pruned = spline3d.prune_modes(stamp_ids, M_3dspline, M)
+        pruned = spline3d.prune_modes(stamp_ids, M_3dspline, M, blocked=True)
         del M_3dspline
         M.data[pruned[M.indices]] = 0
         M.eliminate_zeros()
@@ -712,7 +712,8 @@ def fit_3dspline(dataobj, spline3d,
         - the pixels of each stamp are selected once in the parent process (_stamp_pixel_indices) instead of testing
           all the pixels of the data for every stamp;
         - Catmull-Rom basis: sparse design matrices (each sample depends on 64 of the parameters of its stamp), as for
-          the B-spline bases;
+          the B-spline bases, and the selection of the modes that are fitted (Spline3D.prune_modes) computed by blocks
+          of modes (blocked=True);
         - only the part of the priors used by each stamp is sent to it;
         - no transparent huge pages for the numpy arrays of the stamps (see _set_numpy_madvise_hugepage).
         The cardinal basis has no local support, so its design matrices stay dense.

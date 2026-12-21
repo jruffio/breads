@@ -714,6 +714,8 @@ def test_prune_modes_sparse_matches_dense():
             M_sparse = sp.design_matrix_sparse(stamp, sx[ext], sy[ext], w[ext])
             np.testing.assert_array_equal(M_sparse.toarray(), M)
             np.testing.assert_array_equal(sp.prune_modes(stamp, M_sparse, M_sparse), sp.prune_modes(stamp, M, M))
+            np.testing.assert_array_equal(sp.prune_modes(stamp, M_sparse, M_sparse, blocked=True),
+                                          sp.prune_modes(stamp, M, M))
 
 
 def test_fit_3dspline_fast_parallel():
@@ -762,3 +764,27 @@ def test_fit_3dspline_sparse_solver_same_results(basis, fast):
     np.testing.assert_array_equal(np.isfinite(merr0), np.isfinite(merr1))
     np.testing.assert_allclose(merr1[np.isfinite(merr0)], merr0[np.isfinite(merr0)], rtol=1e-3,
                                atol=1e-6 * np.nanmax(np.abs(merr0)))
+
+
+def test_prune_modes_decorrelation_blocked():
+    """The blocked computation of the greedy decorrelation selection keeps the same modes as the original loop, on
+    random matrices with redundant columns (several block sizes, more and fewer columns than a block)."""
+    from breads.jwst_tools.spline3d import _greedy_decorrelation_blocked
+    rng = np.random.default_rng(0)
+    for n_cols, n_dup in [(10, 3), (150, 40), (300, 100)]:
+        A = rng.normal(size=(400, n_cols - n_dup))
+        # redundant columns: combinations of a few others plus a small or large independent part
+        B = A[:, rng.integers(0, A.shape[1], (n_dup, 3))].sum(axis=2) + rng.normal(size=(400, n_dup)) * \
+            rng.choice([0.0, 1e-3, 0.05, 0.3], n_dup)
+        M = np.concatenate([A, B], axis=1) * rng.uniform(0.1, 10, n_cols)
+        ref = Spline3D.prune_modes_decorrelation(M)
+        assert 0 < np.sum(ref) < n_cols
+        np.testing.assert_array_equal(Spline3D.prune_modes_decorrelation(M, blocked=True), ref)
+        gram = M.T @ M
+        norms = np.sqrt(np.diag(gram))
+        gram_n = gram / np.outer(norms, norms)
+        order = np.argsort(-norms, kind="stable")
+        for block in [1, 7, 64, 1000]:
+            kept = np.zeros(n_cols, dtype=bool)
+            kept[order[_greedy_decorrelation_blocked(gram_n[np.ix_(order, order)], 1e-2, block=block)]] = True
+            np.testing.assert_array_equal(~kept, ref)
