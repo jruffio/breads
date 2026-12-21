@@ -35,7 +35,7 @@ from breads.utils import broaden, rotate_coordinates, find_closest_leftnright_el
 from breads.utils import get_spline_model
 from breads.utils import get_breads_commit
 from breads.jwst_tools.plotting import save_cube_as_gif,point_cloud_interpolator_2d
-from breads.jwst_tools.splines import fit_3dspline,normalize_rows,evaluate_3dspline_pointcloud,save_3dspline_model_gif,radial_prior_3dspline
+from breads.jwst_tools.splines import fit_3dspline,normalize_rows,evaluate_3dspline_pointcloud,save_3dspline_model_gif,radial_prior_3dspline,plot_3dspline_residuals_vs_flux
 from breads.jwst_tools.spline1d import Spline1D
 from breads.jwst_tools.spline3d import Spline3D
 from breads.jwst_tools.spectra import combine_spectrum
@@ -1989,6 +1989,14 @@ class JWST_IFUs(ABC):
                 plt.imshow(subtracted_im[0:2048, :], origin='lower', cmap='viridis')
                 plt.clim([-mad_res * 20, mad_res * 20])
                 plt.savefig(out_filename.replace(".fits", "_before_after.png"), bbox_inches='tight', dpi=300)
+
+                # |residual| against the model flux, compared with the noise (log-log), next to the gif
+                good = np.isfinite(self.bad_pixels)
+                plot_3dspline_residuals_vs_flux(np.where(good, spline_cont0, np.nan),
+                                                np.where(good, subtracted_im, np.nan),
+                                                np.where(good, self.noise, np.nan),
+                                                out_filename.replace(".fits", "_residuals_vs_flux.png"),
+                                                title=os.path.basename(out_filename))
 
                 _ny, _nx = subtracted_im.shape
                 x = np.arange(_ny)
