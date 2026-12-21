@@ -17,7 +17,7 @@ from multiprocessing.sharedctypes import RawArray
 import progressbar
 
 from breads.utils import get_spline_model
-from breads.fit import fitfm
+from breads.fit import fitfm, fit_linear_sparse
 from breads.jwst_tools.spline1d import Spline1D
 
 def _task_normrows(paras):
@@ -381,6 +381,7 @@ def _task_fit_3dspline(paras):
     # Optional (fit_3dspline with fast=True): candidate pixels of the stamp computed once in the parent process, sparse
     # design matrix for the Catmull-Rom basis, and priors already cut to the parameters of the stamp
     stamp_pixels, sparse_local_basis, presliced_priors = paras[6:9] if len(paras) > 6 else (None, False, False)
+    solver = paras[9] if len(paras) > 9 else "fitfm"
     mp_float_type, mp_bp_type = types_tuple
 
 
@@ -464,8 +465,13 @@ def _task_fit_3dspline(paras):
         d_reg, s_reg = None, None
 
     # The full covariance of the parameters is only needed for the model error of the B-spline bases (see below)
-    _results = fitfm(nonlin_paras=[_d,M,_e,d_reg,s_reg],dataobj=Instrument(),fm_func=_tmp_fm,fm_paras={},
-                    marginalize_noise_scaling=False, scale_noise=False, return_covariance=spline3d.is_bspline)
+    if solver == "sparse":
+        # Same maths as fitfm, less work on the matrices of the parameters (see breads.fit.fit_linear_sparse)
+        _results = fit_linear_sparse(_d, M, _e, d_reg=d_reg, s_reg=s_reg, scale_noise=False,
+                                     marginalize_noise_scaling=False, return_covariance=spline3d.is_bspline)
+    else:
+        _results = fitfm(nonlin_paras=[_d,M,_e,d_reg,s_reg],dataobj=Instrument(),fm_func=_tmp_fm,fm_paras={},
+                        marginalize_noise_scaling=False, scale_noise=False, return_covariance=spline3d.is_bspline)
     bestfit_log_prob, rchi2, linparas, linparas_err = _results[0:4]
     if np.all(np.isnan(linparas)):
         return None
@@ -682,7 +688,7 @@ def radial_prior_3dspline(spline3d, x, y, wavelengths, data, noise, bad_pixels, 
 def fit_3dspline(dataobj, spline3d,
                  stellar_features=None,
                  threshold=10, reg_mean_map=None, reg_std_map=None,
-                 max_cores = 1, fast=False):
+                 max_cores = 1, fast=False, solver="fitfm"):
     """
     Fit a 3D spline (x, y, wavelength) to the point cloud of an IFU data object, stamp by stamp.
 
@@ -710,6 +716,11 @@ def fit_3dspline(dataobj, spline3d,
         - only the part of the priors used by each stamp is sent to it;
         - no transparent huge pages for the numpy arrays of the stamps (see _set_numpy_madvise_hugepage).
         The cardinal basis has no local support, so its design matrices stay dense.
+    solver : str
+        Least squares solver of each stamp. "fitfm" (default): breads.fit.fitfm. "sparse":
+        breads.fit.fit_linear_sparse, same maths (same parameters and errors up to the rounding errors), with less
+        work on the matrices of the parameters (only the diagonal of their covariance, except for the B-spline bases,
+        and no condition number warning). Usually combined with fast=True.
 
     If spline3d.flux_wv_power is not 0, the spline is fitted to data * (wavelengths / WV_REF)**flux_wv_power (noise
     scaled the same way; see breads.jwst_tools.spline3d): the parameters (and the priors reg_mean_map, reg_std_map)
@@ -801,8 +812,12 @@ def fit_3dspline(dataobj, spline3d,
     )
 
     # The data, noise, stellar features etc. are in shared memory; only small objects are passed to each task.
+    if solver not in ("fitfm", "sparse"):
+        raise ValueError(f"Unknown solver '{solver}'. Use 'fitfm' or 'sparse'.")
     if not fast:
-        args_list = [(stamp_ids, spline3d, threshold, reg_mean_map, reg_std_map, types_tuple)
+        args_list = [(stamp_ids, spline3d, threshold, reg_mean_map, reg_std_map, types_tuple, None, False, False,
+                      solver) if solver != "fitfm" else
+                     (stamp_ids, spline3d, threshold, reg_mean_map, reg_std_map, types_tuple)
                      for stamp_ids in stamp_list]
     else:
         stamp_pixels = _stamp_pixel_indices(spline3d, stamp_list, data_np, noise_np, wvs_np, scaled_x_np, scaled_y_np,
@@ -814,7 +829,7 @@ def fit_3dspline(dataobj, spline3d,
                 d_reg, s_reg = np.ravel(reg_mean_map[sw, sy, sx]), np.ravel(reg_std_map[sw, sy, sx])
             else:
                 d_reg, s_reg = None, None
-            args_list.append((stamp_ids, spline3d, threshold, d_reg, s_reg, types_tuple, pixels, True, True))
+            args_list.append((stamp_ids, spline3d, threshold, d_reg, s_reg, types_tuple, pixels, True, True, solver))
         del stamp_pixels
 
     if max_cores <= 1:

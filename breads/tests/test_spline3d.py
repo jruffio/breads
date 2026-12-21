@@ -730,3 +730,35 @@ def test_fit_3dspline_fast_parallel():
     fitted = np.isfinite(paras0)
     np.testing.assert_allclose(paras1[fitted], paras0[fitted], rtol=0, atol=1e-5 * np.nanmax(np.abs(paras0)))
     np.testing.assert_allclose(err1[fitted], err0[fitted], rtol=1e-4)
+
+
+@pytest.mark.parametrize("basis", ["cardinal", "bspline", "catmull_rom"])
+@pytest.mark.parametrize("fast", [False, True])
+def test_fit_3dspline_sparse_solver_same_results(basis, fast):
+    """fit_3dspline(solver="sparse") (breads.fit.fit_linear_sparse) gives the same parameters, errors and model errors
+    (SPLINE_PARAS0_MERR, from the full covariance for the B-spline bases) as the original fit with fitfm."""
+    dataobj = _FakeIFU(ny=120, nx=300)
+    rng = np.random.default_rng(4)
+    dataobj.noise = 0.5 + 0.1 * rng.random(dataobj.data.shape)
+    dataobj.data = dataobj.model + dataobj.noise * rng.normal(size=dataobj.data.shape)
+    sp = Spline3D(np.linspace(4.0, 5.0, 4), np.arange(-0.6, 0.6001, 0.05), np.arange(-0.6, 0.6001, 0.05),
+                  basis=basis, stamp_size=(0.3, 0.3))
+    sx = dataobj.ifux * 4.5 / dataobj.wavelengths
+    sy = dataobj.ifuy * 4.5 / dataobj.wavelengths
+    reg_mean, reg_std, _ = radial_prior_3dspline(sp, sx, sy, dataobj.wavelengths, dataobj.data, dataobj.noise,
+                                                 dataobj.bad_pixels, annulus_width=0.05)
+    model0, _, bp0, _, paras0, err0, merr0 = fit_3dspline(dataobj, sp, threshold=10, max_cores=1,
+                                                          reg_mean_map=reg_mean, reg_std_map=reg_std)
+    model1, _, bp1, _, paras1, err1, merr1 = fit_3dspline(dataobj, sp, threshold=10, max_cores=1,
+                                                          reg_mean_map=reg_mean, reg_std_map=reg_std, fast=fast,
+                                                          solver="sparse")
+    np.testing.assert_array_equal(np.isfinite(bp0), np.isfinite(bp1))
+    np.testing.assert_array_equal(np.isfinite(paras0), np.isfinite(paras1))
+    good = np.isfinite(model0)
+    np.testing.assert_allclose(model1[good], model0[good], rtol=0, atol=1e-5 * np.nanmax(np.abs(model0)))
+    fitted = np.isfinite(paras0)
+    np.testing.assert_allclose(paras1[fitted], paras0[fitted], rtol=0, atol=1e-5 * np.nanmax(np.abs(paras0)))
+    np.testing.assert_allclose(err1[fitted], err0[fitted], rtol=1e-4)
+    np.testing.assert_array_equal(np.isfinite(merr0), np.isfinite(merr1))
+    np.testing.assert_allclose(merr1[np.isfinite(merr0)], merr0[np.isfinite(merr0)], rtol=1e-3,
+                               atol=1e-6 * np.nanmax(np.abs(merr0)))

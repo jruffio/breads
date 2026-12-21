@@ -8,7 +8,7 @@ from scipy.special import loggamma
 from scipy.linalg import cho_factor, cho_solve, get_lapack_funcs
 from scipy import sparse
 
-__all__ =  ('fitfm', 'log_prob', 'combined_log_prob', 'nlog_prob')
+__all__ =  ('fitfm', 'fit_linear_sparse', 'log_prob', 'combined_log_prob', 'nlog_prob')
 
 
 def fitfm(nonlin_paras, dataobj, fm_func, fm_paras, bounds=None, scale_noise=True, marginalize_noise_scaling=False,
@@ -373,6 +373,207 @@ def fitfm(nonlin_paras, dataobj, fm_func, fm_paras, bounds=None, scale_noise=Tru
         linparas_cov[np.ix_(validpara[0], validpara[0])] = covphi / np.outer(_para_scale, _para_scale)
         return log_prob, rchi2, linparas, linparas_err, linparas_cov
     return log_prob, rchi2, linparas, linparas_err
+
+def fit_linear_sparse(d, M, s, d_reg=None, s_reg=None, scale_noise=False, marginalize_noise_scaling=False,
+                      return_covariance=False, warn_condition=False):
+    """
+    Fit a linear model d = M phi + n to the data, with optional independent Gaussian priors on the parameters, by
+    least squares through the normal equations. Same maths and same outputs as fitfm without bounds (its default fast
+    path, fast_unbounded_solve=True), for a model matrix given directly rather than through a forward model function,
+    with less work on the matrices of the parameters, which dominates for large problems with a sparse M (e.g. the 3D
+    spline fits, ~2000 parameters):
+
+    - the uncertainties of the parameters only need the diagonal of their covariance; it is computed from the inverse
+      of the Cholesky factor of the normal matrix (one LAPACK potri and one matrix product), instead of the full
+      covariance from two solves with a dense right-hand side. The full covariance is only computed if
+      return_covariance is True;
+    - the log determinant of M^T M (regularized fits) is computed from its Cholesky factor (LU decomposition only if
+      it is not positive definite);
+    - the condition number of the covariance (an eigenvalue decomposition, only used to warn about badly conditioned
+      fits) is only computed if warn_condition is True.
+
+    Like fitfm, the columns of M that are zero are not fitted (NaN parameters), the parameters are rescaled to unit
+    norm columns before solving (purely numerical), and if the normal matrix is not positive definite or badly
+    conditioned, the fit falls back to fitfm itself (lsq_linear), so the results are always those of fitfm up to the
+    rounding errors.
+
+    Parameters
+    ----------
+    d : 1d array (N_data)
+        Data, without NaNs.
+    M : 2d array or scipy sparse matrix (N_data x N_linear_parameters)
+        Model matrix.
+    s : 1d array (N_data)
+        Noise (standard deviation) of the data.
+    d_reg, s_reg : 1d arrays (N_linear_parameters) or None
+        Mean and width of independent Gaussian priors on the parameters (NaN width: no prior on that parameter), as
+        the "regularization" output of a forward model in fitfm. None: no prior.
+    scale_noise, marginalize_noise_scaling, return_covariance : bool
+        Same as fitfm.
+    warn_condition : bool
+        Regularized fits only: warn if the condition number of the covariance is above 1e10, as fitfm does (costs an
+        eigenvalue decomposition). Default False.
+
+    Returns
+    -------
+    log_prob, rchi2, linparas, linparas_err[, linparas_cov]
+        Same as fitfm.
+    """
+    d = np.asarray(d)
+    s = np.asarray(s)
+    N_linpara = M.shape[1]
+    N_data = np.size(d)
+    if N_data == 0:
+        return _invalid_outputs(N_linpara, return_covariance)
+
+    def _fitfm_fallback():
+        fm_func = (lambda nonlin_paras, dataobj: (d, M, s, {"regularization": (d_reg, s_reg)})) \
+            if (d_reg is not None and s_reg is not None) else (lambda nonlin_paras, dataobj: (d, M, s))
+        return fitfm(nonlin_paras=[], dataobj=None, fm_func=fm_func, fm_paras={}, scale_noise=scale_noise,
+                     marginalize_noise_scaling=marginalize_noise_scaling, return_covariance=return_covariance)
+
+    # Columns full of 0 are not fitted (as in fitfm)
+    is_sparse = sparse.issparse(M)
+    if is_sparse:
+        M_n = sparse.csr_matrix(M)
+        abs_col_sums = np.asarray(abs(M_n).T @ (1 / s)).ravel()
+    else:
+        M_n = M
+        abs_col_sums = _abs_normalized_column_sums(M, s)
+    validpara = np.where(~np.isclose(abs_col_sums, 0, atol=1e-10))
+    M_n = M_n[:, validpara[0]]
+
+    # Normalization by the noise
+    d_n = d / s
+    if is_sparse:
+        M_n = sparse.csr_matrix(M_n, dtype=np.result_type(M_n.dtype, s.dtype))
+        M_n.data /= np.repeat(s, np.diff(M_n.indptr))
+    elif np.result_type(M_n.dtype, s.dtype) == M_n.dtype:
+        M_n /= s[:, None]
+    else:
+        M_n = M_n / s[:, None]
+
+    is_regularized = False
+    if d_reg is not None and s_reg is not None:
+        is_regularized = not (np.sum(~np.isnan(d_reg)) == 0 or np.sum(~np.isnan(s_reg)) == 0)
+        if is_regularized and marginalize_noise_scaling:
+            raise Exception("The maths for the marginalization of the noise scaling factor is not compatible with the regularization. Set marginalize_noise_scaling = False")
+
+    # Rescaling of the parameters to unit norm columns (see fitfm)
+    if is_sparse:
+        _para_scale2 = np.asarray(M_n.multiply(M_n).sum(axis=0)).ravel()
+    else:
+        _para_scale2 = np.nansum(M_n ** 2, axis=0)
+    if is_regularized:
+        _s_reg_valid = np.asarray(s_reg, dtype=float)[validpara]
+        _has_prior = np.isfinite(_s_reg_valid) & (_s_reg_valid != 0)
+        _para_scale2[_has_prior] += 1.0 / _s_reg_valid[_has_prior] ** 2
+    _para_scale = np.sqrt(_para_scale2)
+    _para_scale[~(np.isfinite(_para_scale) & (_para_scale > 0))] = 1.0
+    if is_sparse:
+        M_n.data /= _para_scale[M_n.indices]
+    elif np.result_type(M_n.dtype, _para_scale.dtype) == M_n.dtype:
+        M_n /= _para_scale[None, :]
+    else:
+        M_n = M_n / _para_scale[None, :]
+    logdet_para_scale = 2 * np.sum(np.log(_para_scale))
+    N_fit_paras = M_n.shape[1]
+
+    covphi = None
+    if not is_regularized:
+        MTM = _symmetric_gram(M_n)
+        fast_fit = _cholesky_normal_equations(MTM, _matvec(M_n.T, d_n))
+        if fast_fit is None:
+            return _fitfm_fallback()
+        c_and_lower, paras = fast_fit
+        _, _, chi2, rchi2, noise_scaling = _residual_stats(M_n, d_n, paras, N_data=None)
+        if not scale_noise:
+            noise_scaling = 1.0
+        logdet_Sigma = np.sum(2 * np.log(s))
+        MTM_inv = _cholesky_inverse(c_and_lower)
+        diagcovphi = noise_scaling ** 2 * np.diag(MTM_inv)
+        if return_covariance:
+            covphi = noise_scaling ** 2 * MTM_inv
+        logdet_icovphi0 = 2 * np.sum(np.log(np.diag(c_and_lower[0]))) + logdet_para_scale
+    else:
+        s_reg_v = np.asarray(s_reg)[validpara] * _para_scale
+        d_reg_v = np.asarray(d_reg)[validpara] * _para_scale
+        where_finite_reg = np.where(np.isfinite(s_reg_v))
+        s_reg_v = s_reg_v[where_finite_reg]
+        d_reg_v = d_reg_v[where_finite_reg]
+        logdet_reg_scale = 2 * np.sum(np.log(_para_scale[where_finite_reg]))
+        fast_fit = _fit_regularized_normal_equations(M_n, d_n, d_reg_v, s_reg_v, where_finite_reg[0], scale_noise)
+        if fast_fit is None:
+            return _fitfm_fallback()
+        paras, chi2, rchi2, noise_scaling, MTM_no_reg, MTM, c_and_lower = fast_fit
+        if scale_noise:
+            s_all = np.concatenate([s * noise_scaling, s_reg_v])
+            noise_scaling = 1
+        else:
+            s_all = np.concatenate([s, s_reg_v])
+        logdet_Sigma = np.sum(2 * np.log(s_all)) - logdet_reg_scale
+
+        # covphi = MTM^-1 MTM_no_reg MTM^-1: its diagonal is sum_j (MTM^-1 MTM_no_reg)_ij (MTM^-1)_ji
+        MTM_inv = _cholesky_inverse(c_and_lower)
+        Y = np.dot(MTM_inv, MTM_no_reg)
+        diagcovphi = np.einsum("ij,ji->i", Y, MTM_inv)
+        if return_covariance or warn_condition:
+            covphi = np.dot(Y, MTM_inv)
+            covphi = 0.5 * (covphi + covphi.T)
+        del Y
+        if warn_condition:
+            eigvals = np.linalg.eigvalsh(covphi / np.outer(_para_scale, _para_scale))
+            cond = np.abs(eigvals.max() / eigvals.min())
+            if cond > 1e10:
+                warn(f"conditioning number too high (>1e10): cond={cond} (fit_linear_sparse)")
+
+        logdet_MTM = 2 * np.sum(np.log(np.diag(c_and_lower[0])))
+        _diag_no_reg = np.sqrt(np.diag(MTM_no_reg))
+        normalized_no_reg = MTM_no_reg / np.outer(_diag_no_reg, _diag_no_reg)
+        try:
+            logdet_normalized = 2 * np.sum(np.log(np.diag(cho_factor(normalized_no_reg, lower=True)[0])))
+        except (np.linalg.LinAlgError, ValueError):
+            logdet_normalized = np.linalg.slogdet(normalized_no_reg)[1]  # as fitfm
+        logdet_MTM_no_reg = logdet_normalized + 2 * np.sum(np.log(_diag_no_reg))
+        logdet_icovphi0 = 2 * logdet_MTM - logdet_MTM_no_reg + logdet_para_scale
+
+    diagcovphi = np.array(diagcovphi, dtype=float)
+    diagcovphi[np.where(diagcovphi < 0.0)] = np.nan
+    paras_err = np.sqrt(diagcovphi)
+
+    if marginalize_noise_scaling and not is_regularized:
+        log_prob = (N_fit_paras - N_data) / 2 * np.log(2 * np.pi) - 0.5 * logdet_Sigma - 0.5 * logdet_icovphi0 \
+                   - ((N_data - N_fit_paras + 2 - 1) / 2) * np.log(chi2) + loggamma((N_data - N_fit_paras + 2 - 1) / 2)
+    else:
+        log_prob = ((N_fit_paras - N_data) / 2) * np.log(2 * np.pi) - 0.5 * logdet_Sigma - 0.5 * logdet_icovphi0 \
+                   - ((N_data - N_fit_paras) / 2) * np.log(noise_scaling ** 2) - 0.5 * chi2 / noise_scaling ** 2
+
+    linparas = np.full(N_linpara, np.nan)
+    linparas_err = np.full(N_linpara, np.nan)
+    linparas[validpara] = paras / _para_scale
+    linparas_err[validpara] = paras_err / _para_scale
+    if return_covariance:
+        linparas_cov = np.full((N_linpara, N_linpara), np.nan)
+        linparas_cov[np.ix_(validpara[0], validpara[0])] = covphi / np.outer(_para_scale, _para_scale)
+        return log_prob, rchi2, linparas, linparas_err, linparas_cov
+    return log_prob, rchi2, linparas, linparas_err
+
+
+def _cholesky_inverse(c_and_lower):
+    """Inverse of a symmetric positive definite matrix from its Cholesky factor (output of cho_factor), with LAPACK
+    potri (about a third of the work of cho_solve with the identity). Returns the full symmetric matrix."""
+    c, lower = c_and_lower
+    potri, = get_lapack_funcs(("potri",), (c,))
+    inv, info = potri(c, lower=lower)
+    if info != 0:
+        return cho_solve(c_and_lower, np.eye(c.shape[0]))
+    # potri only fills the triangle of the factor
+    if lower:
+        inv = np.tril(inv) + np.tril(inv, -1).T
+    else:
+        inv = np.triu(inv) + np.triu(inv, 1).T
+    return inv
+
 
 def log_prob(nonlin_paras, dataobj, fm_func, fm_paras, nonlin_lnprior_func=None, bounds=None, scale_noise=True, marginalize_noise_scaling=False):
     """

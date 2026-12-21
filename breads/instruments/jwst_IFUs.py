@@ -1638,7 +1638,8 @@ class JWST_IFUs(ABC):
             0.1), radial_nsigma (default 5), prior_nsigma (default 10), faint_fraction (default 0.1).
         fast : bool
             Faster implementation of the 3D spline fit, same results up to the rounding errors (see
-            breads.jwst_tools.splines.fit_3dspline). Default False (original implementation).
+            breads.jwst_tools.splines.fit_3dspline, keywords fast=True and solver="sparse"). Default False (original
+            implementation).
 
         Returns
         -------
@@ -1687,7 +1688,7 @@ class JWST_IFUs(ABC):
         spline_cont0, _, new_badpixs, residuals, spline3d_paras_np,spline3d_paras_err_np,spline3d_merr_paras_np = fit_3dspline(self, spline3d,
                                                             reg_mean_map=reg_mean_map_init, reg_std_map=reg_std_map_init,
                                                             max_cores=max_cores,threshold=threshold_badpix,
-                                                            fast=fast)
+                                                            fast=fast, solver="sparse" if fast else "fitfm")
 
 
         continuum = copy(spline_cont0)
@@ -1860,7 +1861,8 @@ class JWST_IFUs(ABC):
             the faintest good pixels used to compute the noise floor (default 0.1).
         fast : bool
             Faster implementation of the 3D spline fit, same results up to the rounding errors (see
-            breads.jwst_tools.splines.fit_3dspline). Default False (original implementation).
+            breads.jwst_tools.splines.fit_3dspline, keywords fast=True and solver="sparse"). Default False (original
+            implementation).
 
         Returns
         -------
@@ -1945,7 +1947,8 @@ class JWST_IFUs(ABC):
         for k in range(N_iter):
             _out = fit_3dspline(self, spline3d, stellar_features=stellar_features,
                                 reg_mean_map=reg_mean_map_init, reg_std_map=reg_std_map_init,
-                                max_cores=max_cores,threshold=threshold_badpix, fast=fast)
+                                max_cores=max_cores,threshold=threshold_badpix, fast=fast,
+                                solver="sparse" if fast else "fitfm")
             spline_cont0, _, new_badpixs, subtracted_im, spline3d_paras_np, spline3d_paras_err_np, spline3d_merr_paras_np = _out
             self.bad_pixels = self.bad_pixels * new_badpixs
 
