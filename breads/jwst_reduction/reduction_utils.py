@@ -3749,7 +3749,7 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
                     "regularization": "user","reg_mean_map":reg_mean_map, "reg_std_map":reg_std_map,"stellar_features0":stellar_features0,
                     "use_stpsf":use_stpsf,
                     "fix_fitting_region_around_xy":fix_fitting_region_around_xy}
-        fm_func = hc_atmgrid_splinefm_jwst_ifu_cal
+        fm_func_used = hc_atmgrid_splinefm_jwst_ifu_cal
 
 
         if 0:
@@ -3765,7 +3765,7 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
             # d is the data vector a the specified location
             # M is the linear component of the model. M is a function of the non linear parameters x,y,rv
             # s is the vector of uncertainties corresponding to d
-            d, M, s, extra_outputs = fm_func(nonlin_paras, dataobj, **fm_paras)
+            d, M, s, extra_outputs = fm_func_used(nonlin_paras, dataobj, **fm_paras)
             where_finite = extra_outputs["where_trace_finite"]
             w = extra_outputs["wvs"]
             x = extra_outputs["ras"]
@@ -3811,7 +3811,7 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
             # print("rchi2", rchi2)
             # print("log_prob", log_prob)
             # nonlin_paras = [nonlin_paras[0],nonlin_paras[1]+1e-5,nonlin_paras[2]]
-            log_prob, rchi2, linparas, linparas_err = fitfm(nonlin_paras, dataobj, fm_func, fm_paras,scale_noise=False, bounds=None)
+            log_prob, rchi2, linparas, linparas_err = fitfm(nonlin_paras, dataobj, fm_func_used, fm_paras,scale_noise=False, bounds=None)
 
             paras = linparas[validpara]
             print("best fit", linparas[0:5])
@@ -3915,13 +3915,13 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
             plt.show()
 
         if return_fm:
-            return dataobj, fm_func, fm_paras
+            return dataobj, fm_func_used, fm_paras
 
         if mppool is not None:
             numthreads = mppool._processes
         else:
             numthreads = None
-        log_prob, rchi2, linparas, linparas_err = grid_search([rv_vec, y_vec, x_vec], dataobj, fm_func, fm_paras,
+        log_prob, rchi2, linparas, linparas_err = grid_search([rv_vec, y_vec, x_vec], dataobj, fm_func_used, fm_paras,
                                                                            numthreads=numthreads, scale_noise=scale_noise)
         N_linpara = linparas.shape[-1]
 

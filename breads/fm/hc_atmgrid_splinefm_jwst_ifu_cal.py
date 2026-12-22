@@ -7,69 +7,20 @@ from scipy.interpolate import interp1d
 
 from breads.utils import get_spline_model
 from breads.jwst_tools.spline1d import Spline1D
+from scipy import sparse
 
 
 
 # pos: (x,y) or fiber, position of the companion
-def hc_atmgrid_splinefm_jwst_ifu_cal(nonlin_paras, cubeobj,
+def _hc_atmgrid_splinefm_jwst_ifu_cal_dense(nonlin_paras, cubeobj,
              atm_grid=None, atm_grid_wvs=None, star_func=None,radius_as=0.2, nodes=20,
              badpixfraction=0.75, fix_parameters=None, Nrows_max=200, detec_KLs=None, wvs_KLs_f=None,
              regularization=None, reg_mean_map=None, reg_std_map=None,stellar_features0=None,use_stpsf=True,
              fix_fitting_region_around_xy = None):
 
     """
-    For high-contrast companions (planet + speckles).
-    Function to create the model matrix M ([Planet spectrum, Star spectrum * M_spline]), the input data 1d vector d and the noise 1d vector.
-    Regularization matrix can be added to the model M with the reg_mean_map and reg_std_map parameters.
-    PCA can be added as well with the detec_KLs and wvs_KLs_f parameters.
-    Args:
-        nonlin_paras: list
-            Non-linear parameters of the model, which are first the parameters defining the atmopsheric grid
-            (atm_grid). The following parameters are the spin (vsini), the radial velocity, and the position (if loc is
-            not defined) of the planet in the FOV.
-                [atm paras ....,vsini,rv,y,x] for 3d cubes (e.g. OSIRIS)
-                [atm paras ....,vsini,rv,y] for 2d (e.g. KPIC, y being fiber)
-                [atm paras ....,vsini,rv] for 1d spectra
-        cubeobj: Must inherit breads.instruments.jwst_IFUs
-            Calibrated data object.
-        atm_grid: Planet atmospheric model grid as a scipy.interpolate.RegularGridInterpolator object.
-            Make sure the wavelength coverage of the grid is just right and not too big as it will slow down the spin broadening.
-        atm_grid_wvs: 1d array
-            Wavelength sampling on which atm_grid is defined. Wavelength needs to be uniformly sampled.
-        star_func: scipy.interpolate._interpolate.interp1d object (only tested with this interpolator object so far)
-            Interpolator object to model the stellar spectrum by continuum normalization to fit the speckle noise in each trace of the detector.
-        radius_as: float (default is 0.2 arcsec)
-            Each pixel with coordinates that are within radius_as of the assumed companion location will be
-            included in the fit. Must be expressed in arcsecond.
-        nodes: int, list of int, list of list, or Spline1D
-            If int, number of nodes equally distributed. If list, custom locations of nodes [x1,x2,..].
-            A plain int/list/array defines a cardinal spline basis. Use a breads.jwst_tools.spline1d.Spline1D to
-            choose the spline basis (e.g. B-splines), in which case the number of linear parameters per row is
-            Spline1D.n_params (not the number of nodes).
-            To model discontinous functions, use a list of list [[x1,...],[xn,...]] TODO not sure I get this.
-            Expressed in pixel coordinates.
-        badpixfraction: float
-            Max fraction of bad pixels in data. if above the threshold it returns all empty numpy arrays for M, d and s matrix.
-        fix_parameters: List.
-            Use to fix the value of some non-linear parameters. The values equal to None are being fitted for,
-            other elements will be fixed to the value specified.
-        Nrows_max: int (default is 200)
-            Maximum number of rows to modelize simultaneously. Basically, if radius_as is too large compare to lambda/D, too many traces would be fitted simultaneously.
-            This parameters assures that the matrix dimensions won't be too large.
-        detec_KLs: None
-        wvs_KLs_f: None
-        regularization: str "user" or None.
-            If set to "user", the values in reg_mean_map and reg_std_map are used to regularized the model fitting incorporating the regularization in the matrices d,M and s.
-        reg_mean_map: 2d array (Nrows, Ncolumns)
-            regularization 2d map of the signal. It helps regularize the sub-splines around those mean values.
-        reg_std_map: 2d array (Nrows, Ncolumns)
-            regularization 2d map of the noise. It helps regularize the sub-splines in those standard deviation intervals.
-
-    Returns:
-        d: Data as a 1d vector with bad pixels removed (no nans)
-        M: Linear model as a matrix of shape (Nd,Np) with bad pixels removed (no nans). Nd is the size of the data
-            vector and Np is the number of linear parameters (1 + Nrows*N_spline_params + KLs).
-        s: Noise vector (standard deviation) as a 1d vector matching d.
+    Original dense version of hc_atmgrid_splinefm_jwst_ifu_cal, kept for MIRI data and detec_KLs (not supported by
+    the sparse version). Same inputs and outputs as hc_atmgrid_splinefm_jwst_ifu_cal.
     """
     extra_outputs = {}
     if fix_parameters is not None:
@@ -359,3 +310,254 @@ def _create_nodes(cubeobj, nodes):
         raise ValueError("Unknown format for nodes.")
     spline = Spline1D.coerce(nodes, wavelengths=cubeobj.wavelengths)
     return spline, spline.n_params
+
+
+def hc_atmgrid_splinefm_jwst_ifu_cal(nonlin_paras, cubeobj,
+             atm_grid=None, atm_grid_wvs=None, star_func=None, radius_as=0.2, nodes=20,
+             badpixfraction=0.75, fix_parameters=None, Nrows_max=200, detec_KLs=None, wvs_KLs_f=None,
+             regularization=None, reg_mean_map=None, reg_std_map=None, stellar_features0=None, use_stpsf=True,
+             fix_fitting_region_around_xy=None, local_selection=True, sparse_output=True):
+    """
+    The model matrix M is a scipy sparse matrix (CSR; fitfm supports it), built directly, and the planet and star
+    spectra are evaluated only on the pixels near the position (within 3 x radius_as, in the selected detector rows):
+    same results as the former dense version (up to round-off), several times faster, and it scales with the number of
+    processes (the dense M, ~0.5% non-zero, made each fit allocate ~1 GB; user, 2026-12-22). MIRI data and detec_KLs
+    use the dense version (_hc_atmgrid_splinefm_jwst_ifu_cal_dense). sparse_output=False returns M as a dense array;
+    local_selection=False evaluates the spectra on the whole detector.
+    For high-contrast companions (planet + speckles).
+    Function to create the model matrix M ([Planet spectrum, Star spectrum * M_spline]), the input data 1d vector d and the noise 1d vector.
+    Regularization matrix can be added to the model M with the reg_mean_map and reg_std_map parameters.
+    PCA can be added as well with the detec_KLs and wvs_KLs_f parameters.
+    Args:
+        nonlin_paras: list
+            Non-linear parameters of the model, which are first the parameters defining the atmopsheric grid
+            (atm_grid). The following parameters are the spin (vsini), the radial velocity, and the position (if loc is
+            not defined) of the planet in the FOV.
+                [atm paras ....,vsini,rv,y,x] for 3d cubes (e.g. OSIRIS)
+                [atm paras ....,vsini,rv,y] for 2d (e.g. KPIC, y being fiber)
+                [atm paras ....,vsini,rv] for 1d spectra
+        cubeobj: Must inherit breads.instruments.jwst_IFUs
+            Calibrated data object.
+        atm_grid: Planet atmospheric model grid as a scipy.interpolate.RegularGridInterpolator object.
+            Make sure the wavelength coverage of the grid is just right and not too big as it will slow down the spin broadening.
+        atm_grid_wvs: 1d array
+            Wavelength sampling on which atm_grid is defined. Wavelength needs to be uniformly sampled.
+        star_func: scipy.interpolate._interpolate.interp1d object (only tested with this interpolator object so far)
+            Interpolator object to model the stellar spectrum by continuum normalization to fit the speckle noise in each trace of the detector.
+        radius_as: float (default is 0.2 arcsec)
+            Each pixel with coordinates that are within radius_as of the assumed companion location will be
+            included in the fit. Must be expressed in arcsecond.
+        nodes: int, list of int, list of list, or Spline1D
+            If int, number of nodes equally distributed. If list, custom locations of nodes [x1,x2,..].
+            A plain int/list/array defines a cardinal spline basis. Use a breads.jwst_tools.spline1d.Spline1D to
+            choose the spline basis (e.g. B-splines), in which case the number of linear parameters per row is
+            Spline1D.n_params (not the number of nodes).
+            To model discontinous functions, use a list of list [[x1,...],[xn,...]] TODO not sure I get this.
+            Expressed in pixel coordinates.
+        badpixfraction: float
+            Max fraction of bad pixels in data. if above the threshold it returns all empty numpy arrays for M, d and s matrix.
+        fix_parameters: List.
+            Use to fix the value of some non-linear parameters. The values equal to None are being fitted for,
+            other elements will be fixed to the value specified.
+        Nrows_max: int (default is 200)
+            Maximum number of rows to modelize simultaneously. Basically, if radius_as is too large compare to lambda/D, too many traces would be fitted simultaneously.
+            This parameters assures that the matrix dimensions won't be too large.
+        detec_KLs: None
+        wvs_KLs_f: None
+        regularization: str "user" or None.
+            If set to "user", the values in reg_mean_map and reg_std_map are used to regularized the model fitting incorporating the regularization in the matrices d,M and s.
+        reg_mean_map: 2d array (Nrows, Ncolumns)
+            regularization 2d map of the signal. It helps regularize the sub-splines around those mean values.
+        reg_std_map: 2d array (Nrows, Ncolumns)
+            regularization 2d map of the noise. It helps regularize the sub-splines in those standard deviation intervals.
+
+    Returns:
+        d: Data as a 1d vector with bad pixels removed (no nans)
+        M: Linear model as a matrix of shape (Nd,Np) with bad pixels removed (no nans). Nd is the size of the data
+            vector and Np is the number of linear parameters (1 + Nrows*N_spline_params + KLs).
+        s: Noise vector (standard deviation) as a 1d vector matching d.
+    """
+    if detec_KLs is not None or cubeobj.ifu_name == 'miri':
+        return _hc_atmgrid_splinefm_jwst_ifu_cal_dense(nonlin_paras, cubeobj, atm_grid=atm_grid,
+                                                       atm_grid_wvs=atm_grid_wvs, star_func=star_func,
+                                                       radius_as=radius_as, nodes=nodes, badpixfraction=badpixfraction,
+                                                       fix_parameters=fix_parameters, Nrows_max=Nrows_max,
+                                                       detec_KLs=detec_KLs, wvs_KLs_f=wvs_KLs_f,
+                                                       regularization=regularization, reg_mean_map=reg_mean_map,
+                                                       reg_std_map=reg_std_map, stellar_features0=stellar_features0,
+                                                       use_stpsf=use_stpsf,
+                                                       fix_fitting_region_around_xy=fix_fitting_region_around_xy)
+    extra_outputs = {}
+    if fix_parameters is not None:
+        _nonlin_paras = np.array(fix_parameters)
+        _nonlin_paras[np.where(np.array(fix_parameters) == None)] = nonlin_paras
+    else:
+        _nonlin_paras = nonlin_paras
+
+    Natmparas = len(atm_grid.values.shape) - 1
+    atm_paras = [p for p in _nonlin_paras[0:Natmparas]]
+    other_nonlin_paras = _nonlin_paras[Natmparas::]
+
+    data = cubeobj.data
+    ny, nx = data.shape
+    noise = cubeobj.noise
+    bad_pixels = cubeobj.bad_pixels
+    ra_array = cubeobj.x
+    dec_array = cubeobj.y
+    wvs = cubeobj.wavelengths
+    pixarea_steradians = cubeobj.area2d
+
+    vsini, rv = other_nonlin_paras[0:2]
+    if vsini < 0:
+        raise ValueError("vsini must be >= 0")
+    comp_ddec_as, comp_dra_as = other_nonlin_paras[2], other_nonlin_paras[3]
+
+    planet_model = atm_grid(atm_paras)[0]
+    if cubeobj.breads_header["DATAUNIT"] != 'MJy/sr':
+        raise TypeError("cubeobj.breads_header['DATAUNIT'] must be 'MJy/sr'")
+    if np.all(planet_model == 0):
+        raise ValueError("Something wrong in planet spectrum, all values are 0")
+    if vsini != 0:
+        spinbroad_model = pyasl.fastRotBroad(atm_grid_wvs, planet_model, 0.1, vsini)
+    else:
+        spinbroad_model = planet_model
+    planet_f = interp1d(atm_grid_wvs, spinbroad_model, bounds_error=False, fill_value=np.nan)
+
+    def get_comp_spec(wv):
+        """Planet spectrum in MJy at the wavelengths wv (same computation as the original, on any subset)."""
+        spec = planet_f(wv * (1 - (rv - cubeobj.bary_RV) / const.c.to('km/s').value)) * (u.W / u.m ** 2 / u.um)
+        spec = spec * (wv * u.um) ** 2 / const.c
+        return spec.to(u.MJy).value
+
+    if fix_fitting_region_around_xy is None:
+        dist2comp_as = np.sqrt((ra_array - comp_dra_as) ** 2 + (dec_array - comp_ddec_as) ** 2)
+    else:
+        fix_x, fix_y = fix_fitting_region_around_xy
+        dist2comp_as = np.sqrt((ra_array - fix_x) ** 2 + (dec_array - fix_y) ** 2)
+
+    mask_comp = dist2comp_as < radius_as
+    larger_mask_comp = dist2comp_as < 3 * radius_as
+    mask_vec = np.nansum(mask_comp, axis=1) >= 50
+    rows_ids = np.where(mask_vec)[0]
+    new_mask = np.tile(mask_vec[:, None], (1, nx))
+
+    if local_selection:
+        # Change 1: candidate pixels first (cheap geometric selection), then the finite checks and the spectra on them
+        candidate = np.where(new_mask & larger_mask_comp)
+        wv_c = wvs[candidate]
+        comp_spec_c = get_comp_spec(wv_c)
+        keep = (np.isfinite(data[candidate]) & np.isfinite(noise[candidate]) & np.isfinite(bad_pixels[candidate])
+                & np.isfinite(comp_spec_c) & np.isfinite(star_func(wv_c)) & (noise[candidate] != 0))
+        where_trace_finite = (candidate[0][keep], candidate[1][keep])
+        comp_spec = comp_spec_c[keep]
+    else:
+        comp_spec_full = get_comp_spec(wvs)
+        finite_mask = (np.isfinite(data) & np.isfinite(noise) & np.isfinite(bad_pixels)
+                       & np.isfinite(comp_spec_full) & np.isfinite(star_func(wvs)))
+        where_trace_finite = np.where(finite_mask & new_mask & larger_mask_comp & (noise != 0))
+        comp_spec = comp_spec_full[where_trace_finite]
+
+    Nrows = np.size(rows_ids)
+    Nd = np.size(where_trace_finite[0])
+    if Nrows > Nrows_max:
+        raise Exception("Too many rows")
+
+    d = data[where_trace_finite]
+    s = noise[where_trace_finite]
+    w = wvs[where_trace_finite]
+    x = ra_array[where_trace_finite]
+    y = dec_array[where_trace_finite]
+    extra_outputs["wvs"] = w
+    extra_outputs["ras"] = x
+    extra_outputs["decs"] = y
+    extra_outputs["rows"] = where_trace_finite[0]
+
+    spline, N_nodes = _create_nodes(cubeobj, nodes)
+    N_linpara = 1
+    if np.size(where_trace_finite[0]) <= (1 - badpixfraction) * np.sum(new_mask * larger_mask_comp):
+        print(f"WARNING: Too many bad pixels in the tested window dra={comp_dra_as} arcsec, ddec={comp_ddec_as} arcsec")
+        return np.array([]), np.array([]).reshape(0, N_linpara), np.array([]), extra_outputs
+
+    if regularization == "user":
+        d_reg_speckles = np.full((Nrows, N_nodes), np.nan)
+        s_reg_speckles = np.full((Nrows, N_nodes), np.nan)
+        wvs_reg_speckles = np.full((Nrows, N_nodes), np.nan)
+        rows_reg_speckles = np.tile(rows_ids[:, None], (1, N_nodes))
+    N_KL = len(wvs_KLs_f) if wvs_KLs_f is not None else 0
+    N_KL_tot = N_KL
+
+    if stellar_features0 is None:
+        stellar_features = star_func(w)
+    else:
+        stellar_features = stellar_features0[where_trace_finite] * star_func(w)
+
+    # Change 2: lists of (data index, column, value) blocks, assembled into a sparse matrix at the end.
+    # Columns: 0 planet, 1 + k*N_nodes + j speckle spline of row k, 1 + Nrows*N_nodes + k*N_KL + l KL mode l of row k.
+    block_rows, block_cols, block_vals = [], [], []
+    if wvs_KLs_f is not None:
+        max_val_KLs = [np.nanmax(np.abs(KL_f(np.linspace(np.nanmin(w), np.nanmax(w), 2000)))) for KL_f in wvs_KLs_f]
+    for _k in range(Nrows):
+        where_finite_and_in_row = np.where(where_trace_finite[0] == rows_ids[_k])[0]
+        if np.size(where_finite_and_in_row) == 0:
+            continue
+        M_spline = spline.get_spline_model(wvs[rows_ids[_k], :])
+        selec_M_spline = M_spline[where_trace_finite[1][where_finite_and_in_row], :]
+        selec_M_spline, removed_modes = spline.prune_modes(selec_M_spline, return_mask=True)
+        values = selec_M_spline * stellar_features[where_finite_and_in_row, None]
+        block_rows.append(np.repeat(where_finite_and_in_row, N_nodes))
+        block_cols.append(np.tile(1 + _k * N_nodes + np.arange(N_nodes), where_finite_and_in_row.size))
+        block_vals.append(values.ravel())
+        if regularization == "user" and reg_mean_map is not None and reg_std_map is not None:
+            d_reg_speckles[_k, :] = reg_mean_map[rows_ids[_k], :]
+            s_reg_speckles[_k, :] = reg_std_map[rows_ids[_k], :]
+            wvs_reg_speckles[_k, :] = spline.param_positions
+            d_reg_speckles[_k, removed_modes] = np.nan
+            s_reg_speckles[_k, removed_modes] = np.nan
+            wvs_reg_speckles[_k, removed_modes] = np.nan
+
+        if wvs_KLs_f is not None and np.size(where_finite_and_in_row) > N_KL_tot:
+            KL_block = np.zeros((where_finite_and_in_row.size, N_KL))
+            for KLid, KL_f in enumerate(wvs_KLs_f):
+                max_val_KL = max_val_KLs[KLid]
+                selec_KL_vec = KL_f(wvs[rows_ids[_k], :])[where_trace_finite[1][where_finite_and_in_row]]
+                if not ((np.nanmax(np.abs(selec_KL_vec)) < 1e-2 * max_val_KL)
+                        or (np.sum(selec_KL_vec > (1e-2 * max_val_KL)) <= N_KL_tot)):
+                    KL_block[:, KLid] = selec_KL_vec
+            block_rows.append(np.repeat(where_finite_and_in_row, N_KL))
+            block_cols.append(np.tile(1 + Nrows * N_nodes + _k * N_KL + np.arange(N_KL), where_finite_and_in_row.size))
+            block_vals.append(KL_block.ravel())
+
+    comp_model = cubeobj.webbpsf_interp((x - comp_dra_as) * cubeobj.breads_header['WBPSFWV0'] / w,
+                                        (y - comp_ddec_as) * cubeobj.breads_header['WBPSFWV0'] / w)
+    if use_stpsf:
+        rescale_flux = np.nansum(pixarea_steradians[where_trace_finite] * comp_model) / np.nansum(comp_model)
+        comp_model /= rescale_flux
+    comp_model = comp_model * comp_spec / 1e12
+    block_rows.append(np.arange(Nd))
+    block_cols.append(np.zeros(Nd, dtype=int))
+    block_vals.append(comp_model)
+
+    N_cols = 1 + Nrows * N_nodes + Nrows * N_KL
+    M = sparse.csr_matrix((np.concatenate(block_vals), (np.concatenate(block_rows), np.concatenate(block_cols))),
+                          shape=(Nd, N_cols))
+    M.eliminate_zeros()  # the dense original has exact zeros there too
+    if not sparse_output:
+        M = M.toarray()
+
+    if regularization == "user":
+        s_reg = np.concatenate([[np.nan], np.ravel(s_reg_speckles)])
+        d_reg = np.concatenate([[np.nan], np.ravel(d_reg_speckles)])
+        wvs_reg = np.concatenate([[np.nan], np.ravel(wvs_reg_speckles)])
+        rows_reg = np.concatenate([[np.nan], np.ravel(rows_reg_speckles)])
+        if wvs_KLs_f is not None:
+            filler = np.full(Nrows * N_KL, np.nan)
+            s_reg = np.concatenate([s_reg, filler])
+            d_reg = np.concatenate([d_reg, filler])
+            wvs_reg = np.concatenate([wvs_reg, filler])
+            rows_reg = np.concatenate([rows_reg, filler])
+        extra_outputs["regularization"] = (d_reg, s_reg)
+        extra_outputs["regularization_wvs"] = wvs_reg
+        extra_outputs["regularization_rows"] = rows_reg
+
+    extra_outputs["where_trace_finite"] = where_trace_finite
+    return d, M, s, extra_outputs
