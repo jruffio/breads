@@ -13,6 +13,9 @@ from astropy import constants as const
 from astropy import units as u
 from astropy.table import Table
 from scipy.interpolate import CloughTocher2DInterpolator, LinearNDInterpolator
+from scipy.spatial import Delaunay
+import hashlib
+from copy import copy as _shallow_copy
 from scipy.interpolate import interp1d
 from scipy.optimize import minimize
 import progressbar
@@ -421,10 +424,7 @@ def _fit_wpsf_task(paras):
         wX, wY, wZ = wifuX[where_wepsf_finite], wifuY[where_wepsf_finite], wepsf[where_wepsf_finite]
         wX, wY = rotate_coordinates(wX, wY, -east2V2_deg, flipx=flipx)
 
-        if linear_interp:
-            webbpsf_interp = LinearNDInterpolator((wX, wY), wZ, fill_value=0.0)
-        else:
-            webbpsf_interp = CloughTocher2DInterpolator((wX, wY), wZ, fill_value=0.0)
+        webbpsf_interp = _psf_interpolator(wX, wY, wZ, linear_interp=linear_interp)
 
         if fit_angle:
             p0 = np.array([0.0, 0.0, 0.0])
@@ -466,6 +466,142 @@ def _fit_wpsf_task(paras):
 
 
 # Define the function to fit
+# ----------------------------------------------------------------------------------------------------------------------
+# PSF interpolation helpers for _fit_wpsf_task (user, 2026-12-22).
+# Why: the worker used to build LinearNDInterpolator((wX, wY), wZ) at every wavelength, which computes a Delaunay
+# triangulation of all the PSF sample positions (~0.2 s for a 150 x 150 BreadsPSF grid) while the centroid fit itself
+# takes ~0.01 s. The sample positions are the same at every wavelength (only the PSF values change), so:
+# 1. the triangulation is computed once per process for each distinct set of sample positions and reused
+#    (_get_psf_triangulation; bit-identical results, works for any irregular set of sample positions);
+# 2. if the samples form a complete, axis-aligned regular grid (e.g. a BreadsPSF), the triangle of each point is found
+#    from its grid cell instead of scipy's search through the triangulation (_GridTriangulationInterpolator; same
+#    triangles and same barycentric weights, bit-identical). Irregular samples (e.g. a rotated STPSF, missing samples,
+#    scattered points) use 1.
+# Measured (claude_test/20261221_fitpsf_speedup): x20 per J1757132 exposure, x12-15 for an eps Eri sequence.
+
+_psf_triangulation_cache = {}
+_psf_grid_interpolator_cache = {}
+
+
+def _psf_points_key(wX, wY):
+    points = np.ascontiguousarray(np.column_stack([wX, wY]), dtype=np.float64)
+    return points, hashlib.sha1(points.tobytes()).hexdigest()
+
+
+def _get_psf_triangulation(wX, wY):
+    """Delaunay triangulation of the PSF sample positions (wX, wY), computed once per process for each distinct set
+    of positions (the key is a hash of the coordinates, so other positions get their own triangulation)."""
+    points, key = _psf_points_key(wX, wY)
+    tri = _psf_triangulation_cache.get(key)
+    if tri is None:
+        if len(_psf_triangulation_cache) > 4:  # bounded memory if the positions change often
+            _psf_triangulation_cache.clear()
+        tri = Delaunay(points)
+        _psf_triangulation_cache[key] = tri
+    return tri
+
+
+class _GridTriangulationInterpolator:
+    """
+    Same piecewise-linear interpolation as scipy's LinearNDInterpolator on the Delaunay triangulation of a complete,
+    axis-aligned regular grid of sample positions, with the triangle of each query point found from its grid cell
+    (one division and one comparison) instead of a search through the triangulation. The triangles (which diagonal
+    splits each cell) and their barycentric transforms are those of the scipy triangulation, so the results are the
+    same. Values outside the grid (outside the convex hull of the samples) are fill_value, as for LinearNDInterpolator.
+    Use with_values(values) to get an interpolator of given sample values (in the order of the triangulation points).
+    """
+
+    def __init__(self, tri, grid_x, grid_y, fill_value=0.0):
+        self.x0, self.dx, self.nx = grid_x[0], grid_x[1] - grid_x[0], len(grid_x)
+        self.y0, self.dy, self.ny = grid_y[0], grid_y[1] - grid_y[0], len(grid_y)
+        self.fill_value = fill_value
+        cell_i, cell_j = np.meshgrid(np.arange(self.nx - 1), np.arange(self.ny - 1), indexing="ij")
+        cell_i, cell_j = cell_i.ravel(), cell_j.ravel()
+
+        def triangle_at(u, v):
+            """Triangle containing the point at (u, v) (fractions of a cell) of every cell."""
+            return tri.find_simplex(np.column_stack([self.x0 + (cell_i + u) * self.dx,
+                                                     self.y0 + (cell_j + v) * self.dy]))
+
+        # (0.2, 0.4) is above the main diagonal and below the other one, (0.4, 0.2) below both, (0.8, 0.6) below the
+        # main diagonal and above the other one: (0.2, 0.4) and (0.4, 0.2) are in different triangles only if the cell
+        # is split along its main diagonal (0,0)-(1,1).
+        t_a, t_b, t_c = triangle_at(0.2, 0.4), triangle_at(0.8, 0.6), triangle_at(0.4, 0.2)
+        self.main_diagonal = t_a != t_c
+        self.triangle_1 = np.where(self.main_diagonal, t_c, t_a)  # u > v (main diagonal) or u + v < 1 (other one)
+        self.triangle_2 = np.where(self.main_diagonal, t_a, t_b)
+        if np.any(self.triangle_1 < 0) or np.any(self.triangle_2 < 0):
+            raise ValueError("grid cell outside the triangulation")
+        self.transform = tri.transform  # (n_triangles, 3, 2)
+        self.vertices = tri.simplices
+        self.values = None
+
+    def with_values(self, values):
+        """Shallow copy of this interpolator with the given sample values (the grid tables are shared)."""
+        out = _shallow_copy(self)
+        out.values = np.asarray(values, dtype=np.float64)
+        return out
+
+    def __call__(self, x, y):
+        x = np.asarray(x, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        fx = (x - self.x0) / self.dx
+        fy = (y - self.y0) / self.dy
+        inside = (fx >= 0) & (fx <= self.nx - 1) & (fy >= 0) & (fy <= self.ny - 1)
+        out = np.full(x.shape, self.fill_value, dtype=np.float64)
+        if not np.any(inside):
+            return out
+        i = np.minimum(np.floor(fx[inside]).astype(np.int64), self.nx - 2)  # last grid line: last cell
+        j = np.minimum(np.floor(fy[inside]).astype(np.int64), self.ny - 2)
+        u, v = fx[inside] - i, fy[inside] - j
+        cell = i * (self.ny - 1) + j
+        first = np.where(self.main_diagonal[cell], u > v, u + v < 1)
+        triangle = np.where(first, self.triangle_1[cell], self.triangle_2[cell])
+        T = self.transform[triangle]
+        dx = x[inside] - T[:, 2, 0]
+        dy = y[inside] - T[:, 2, 1]
+        c0 = T[:, 0, 0] * dx + T[:, 0, 1] * dy
+        c1 = T[:, 1, 0] * dx + T[:, 1, 1] * dy
+        c2 = 1.0 - c0 - c1
+        vertices = self.vertices[triangle]
+        out[inside] = (c0 * self.values[vertices[:, 0]] + c1 * self.values[vertices[:, 1]]
+                       + c2 * self.values[vertices[:, 2]])
+        return out
+
+
+def _get_psf_grid_interpolator(wX, wY):
+    """_GridTriangulationInterpolator of the PSF sample positions if they form a complete, axis-aligned regular grid,
+    else None (computed once per process for each distinct set of positions)."""
+    points, key = _psf_points_key(wX, wY)
+    if key in _psf_grid_interpolator_cache:
+        return _psf_grid_interpolator_cache[key]
+    grid = None
+    unique_x, unique_y = np.unique(wX), np.unique(wY)
+    if unique_x.size * unique_y.size == np.size(wX) and unique_x.size > 2 and unique_y.size > 2:
+        step_x, step_y = np.diff(unique_x), np.diff(unique_y)
+        if np.allclose(step_x, step_x[0], rtol=1e-6, atol=0) and np.allclose(step_y, step_y[0], rtol=1e-6, atol=0):
+            try:
+                grid = _GridTriangulationInterpolator(_get_psf_triangulation(wX, wY), unique_x, unique_y)
+            except ValueError:
+                grid = None
+    if len(_psf_grid_interpolator_cache) > 4:
+        _psf_grid_interpolator_cache.clear()
+    _psf_grid_interpolator_cache[key] = grid
+    return grid
+
+
+def _psf_interpolator(wX, wY, wZ, linear_interp=True):
+    """Interpolator of the PSF values wZ at the sample positions (wX, wY), as LinearNDInterpolator((wX, wY), wZ,
+    fill_value=0.0) (or CloughTocher2DInterpolator if not linear_interp), reusing the triangulation and, for a regular
+    grid, the grid-cell lookup (see above)."""
+    if linear_interp:
+        grid = _get_psf_grid_interpolator(wX, wY)
+        if grid is not None:
+            return grid.with_values(wZ)
+        return LinearNDInterpolator(_get_psf_triangulation(wX, wY), wZ, fill_value=0.0)
+    return CloughTocher2DInterpolator(_get_psf_triangulation(wX, wY), wZ, fill_value=0.0)
+
+
 def _fitpsf_costfunc(paras, _x, _y, data, error, _webbpsf_interp):
     """ Cost function used in PSF fitting
 
