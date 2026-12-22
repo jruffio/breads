@@ -276,3 +276,19 @@ def test_fit_arrow_real_forward_model():
                 _assert_close_fits(new, old, flux_tol=1e-7, err_tol=1e-8, logp_tol=1e-6)
         stats = get_fit_arrow_stats()
         assert n_fitted > 10 and stats["arrow"] >= n_fitted // 2
+
+
+def test_compress_rows_exact():
+    """Compact storage of the cached spline rows: rebuilt to the last bit, or kept dense."""
+    sp = Spline1D(np.linspace(3.0, 5.0, 20), basis="catmull_rom")
+    x = np.linspace(2.9, 5.1, 700)
+    values = sp.get_spline_model(x)
+    compressed = fm_module._compress_rows(values)
+    assert isinstance(compressed, fm_module._WindowRows) and compressed.window.shape[1] <= 4
+    positions = np.array([5, 0, 699, 300, 300])
+    assert np.array_equal(compressed.expand(positions).view(np.uint64), values[positions].view(np.uint64))
+    values_negzero = values.copy()
+    values_negzero[10, 15] = -0.0  # a negative zero outside the window: not rebuilt exactly, so kept dense
+    assert fm_module._compress_rows(values_negzero) is values_negzero
+    dense = Spline1D(np.linspace(3.0, 5.0, 20)).get_spline_model(x)  # cardinal basis: not local
+    assert fm_module._compress_rows(dense) is dense

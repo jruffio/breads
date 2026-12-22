@@ -423,22 +423,67 @@ class _FMCache:
             return entry[1], entry[2]
         values_full = np.asarray(func(wv_row))
         finite_cols = np.flatnonzero(np.isfinite(wv_row))
-        col_map = np.full(wv_row.shape[0], -1, dtype=np.intp)
+        col_map = np.full(wv_row.shape[0], -1, dtype=np.int32)
         col_map[finite_cols] = np.arange(finite_cols.size)
-        values = np.ascontiguousarray(values_full[finite_cols])
+        values = _compress_rows(np.ascontiguousarray(values_full[finite_cols]))
         if entry is not None:
-            self.nbytes -= entry[0].nbytes + entry[1].nbytes + entry[2].nbytes
+            self.nbytes -= _entry_nbytes(entry)
             del self.rows[full_key]
         entry = (np.array(wv_row, copy=True), col_map, values, references)
         self.rows[full_key] = entry
-        self.nbytes += entry[0].nbytes + entry[1].nbytes + entry[2].nbytes
+        self.nbytes += _entry_nbytes(entry)
         while self.nbytes > _ROW_CACHE_MAX_BYTES and len(self.rows) > 1:
             _, old = self.rows.popitem(last=False)
-            self.nbytes -= old[0].nbytes + old[1].nbytes + old[2].nbytes
+            self.nbytes -= _entry_nbytes(old)
         return col_map, values
 
 
 _FM_CACHE = _FMCache()
+
+
+class _WindowRows:
+    """A 2d array (pixels x columns) whose non-zero values are, for each pixel, within a window of W consecutive
+    columns (e.g. a local spline basis: 4 non-zero columns per pixel for Catmull-Rom or cubic B-splines, instead of all
+    the nodes): stores the first column of each window and the W values. Rebuilt exactly by expand()."""
+
+    def __init__(self, first, window, n_cols):
+        self.first, self.window, self.n_cols = first, window, n_cols
+        self.nbytes = first.nbytes + window.nbytes
+
+    def expand(self, positions):
+        """Dense rows positions (a new array)."""
+        out = np.zeros((positions.size, self.n_cols), dtype=self.window.dtype)
+        width = self.window.shape[1]
+        out[np.arange(positions.size)[:, None], self.first[positions][:, None] + np.arange(width)] = \
+            self.window[positions]
+        return out
+
+
+def _compress_rows(values):
+    """values (pixels x columns) as a _WindowRows if its non-zero values fit in windows of at most half the columns and
+    if the dense array is rebuilt from it to the last bit (zeros included), otherwise values itself."""
+    if values.ndim != 2 or values.shape[0] == 0 or values.shape[1] < 4:
+        return values
+    n_pix, n_cols = values.shape
+    nonzero = values != 0
+    any_nonzero = np.any(nonzero, axis=1)
+    first = np.where(any_nonzero, np.argmax(nonzero, axis=1), 0)
+    last = np.where(any_nonzero, n_cols - 1 - np.argmax(nonzero[:, ::-1], axis=1), 0)
+    width = int(np.max(last - first)) + 1
+    if width > n_cols // 2:
+        return values
+    first = np.minimum(first, n_cols - width).astype(np.int32)
+    window = values[np.arange(n_pix)[:, None], first[:, None] + np.arange(width)]
+    compressed = _WindowRows(first, np.ascontiguousarray(window), n_cols)
+    rebuilt = compressed.expand(np.arange(n_pix))
+    if not np.array_equal(rebuilt.view(np.uint8), values.view(np.uint8)):  # bit for bit (e.g. a -0.0 would differ)
+        return values
+    return compressed
+
+
+def _entry_nbytes(entry):
+    """Memory of a cache entry (row wavelengths, column map, values)."""
+    return entry[0].nbytes + entry[1].nbytes + entry[2].nbytes
 
 
 def _spline_key(spline):
@@ -453,6 +498,8 @@ def _gather_row_values(col_map, values, cols):
     positions = col_map[cols]
     if np.any(positions < 0):
         return None
+    if isinstance(values, _WindowRows):
+        return values.expand(positions)
     return values[positions]
 
 
