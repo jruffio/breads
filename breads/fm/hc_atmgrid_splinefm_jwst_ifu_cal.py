@@ -5,6 +5,9 @@ from astropy import constants as const
 from matplotlib import pyplot as plt
 from scipy.interpolate import interp1d
 
+import weakref
+from collections import OrderedDict
+
 from breads.utils import get_spline_model
 from breads.jwst_tools.spline1d import Spline1D
 from scipy import sparse
@@ -301,6 +304,204 @@ def _hc_atmgrid_splinefm_jwst_ifu_cal_dense(nonlin_paras, cubeobj,
     return d, M, s, extra_outputs
 
 
+# ----------------------------------------------------------------------------------------------------------------------
+# Cache of the quantities that do not depend on the position or the RV of the companion (2026-12-22)
+#
+# At every grid point of an S/N map, the forward model used to evaluate, for each detector row near the position, the
+# spline basis of the starlight, the KL modes and the star spectrum on the whole row, and to compute the distance to the
+# position for every pixel of the detector. None of this depends on the position or the RV, only on the data object and
+# on the forward model parameters. It is now computed once per detector row (or once per data object for the sky index
+# of the pixels) and kept in memory within the process, for the following grid points. The forward model outputs (d, M,
+# s, priors) are identical to the last bit: the cached values come from the same function calls as before, on the same
+# inputs. (Ideas from breads_fast, D. Mawet, 2026-12: compute the spline basis, the star spectrum and the KL modes once
+# per pixel rather than once per grid point, and find the pixels with a coarse grid on the sky.)
+#
+# Keys, so that a cached value is never used for other inputs:
+#   - the cache belongs to one data object (weak reference); another data object resets it;
+#   - per-row values are stored with a copy of the wavelengths of the row, which is compared to the current row at each
+#     use (exact comparison), and with the spline basis (type, basis, degree and nodes, by value), the KL interpolators
+#     or the star interpolator (by identity; the cache holds a reference to them so that their ids are not reused);
+#   - the sky index of the pixels is stored with a fingerprint of the coordinate arrays (exact integer sums of their bit
+#     patterns along each axis), recomputed at each call, so that a change of the coordinates rebuilds it.
+# The star spectrum is only cached for scipy interp1d interpolators, whose values at each wavelength do not depend on
+# the other wavelengths of the call (any other star_func is called on the selected pixels, as before).
+# The memory of the per-row values is bounded (least recently used rows are dropped): _ROW_CACHE_MAX_BYTES.
+
+_ROW_CACHE_MAX_BYTES = 256 * 1024 ** 2
+
+
+class _SkyIndex:
+    """Pixels of the detector sorted by cells of a coarse grid on the sky (x, y coordinates of the data object), to find
+    the pixels that can be within a given distance of a position without computing the distance for every pixel."""
+
+    def __init__(self, x, y):
+        self.ny, self.nx = x.shape
+        finite = np.flatnonzero(np.isfinite(x) & np.isfinite(y))  # pixels with NaN coordinates are never selected
+        xf, yf = x.ravel()[finite].astype(np.float64), y.ravel()[finite].astype(np.float64)
+        self.empty = finite.size == 0
+        if self.empty:
+            return
+        self.x0, self.y0 = np.min(xf), np.min(yf)
+        extent = max(np.max(xf) - self.x0, np.max(yf) - self.y0)
+        self.cell = extent / 128 if extent > 0 else 1.0
+        self.ncx = int(np.floor((np.max(xf) - self.x0) / self.cell)) + 1
+        self.ncy = int(np.floor((np.max(yf) - self.y0) / self.cell)) + 1
+        ix = np.clip(np.floor((xf - self.x0) / self.cell).astype(np.int64), 0, self.ncx - 1)
+        iy = np.clip(np.floor((yf - self.y0) / self.cell).astype(np.int64), 0, self.ncy - 1)
+        cell_id = iy * self.ncx + ix
+        order = np.argsort(cell_id, kind="stable")
+        self.pixels = finite[order]
+        self.starts = np.searchsorted(cell_id[order], np.arange(self.ncx * self.ncy + 1))
+
+    def pixels_near(self, cx, cy, radius):
+        """Flat indices (not sorted) of a superset of the pixels whose distance to (cx, cy) is below radius: all the
+        pixels of the grid cells that overlap the square of half-side radius around the position, plus one cell of
+        margin on each side (for the rounding errors)."""
+        if self.empty or not (np.isfinite(cx) and np.isfinite(cy) and np.isfinite(radius)):
+            return np.zeros(0, dtype=np.intp)
+        ix_lo = int(np.floor((cx - radius - self.x0) / self.cell)) - 1
+        ix_hi = int(np.floor((cx + radius - self.x0) / self.cell)) + 1
+        iy_lo = int(np.floor((cy - radius - self.y0) / self.cell)) - 1
+        iy_hi = int(np.floor((cy + radius - self.y0) / self.cell)) + 1
+        ix_lo, ix_hi = max(ix_lo, 0), min(ix_hi, self.ncx - 1)
+        iy_lo, iy_hi = max(iy_lo, 0), min(iy_hi, self.ncy - 1)
+        if ix_lo > ix_hi or iy_lo > iy_hi:
+            return np.zeros(0, dtype=np.intp)
+        pieces = [self.pixels[self.starts[iy * self.ncx + ix_lo]:self.starts[iy * self.ncx + ix_hi + 1]]
+                  for iy in range(iy_lo, iy_hi + 1)]
+        return np.concatenate(pieces)
+
+
+def _array_fingerprint(a):
+    """Identity and content fingerprint of an array: exact integer sums (modulo 2**64) of its bit patterns along each
+    axis. Any change of a value changes it, except changes that keep all the row and column sums of the bit patterns."""
+    a = np.ascontiguousarray(a)
+    bits = a.view(np.dtype(f"u{a.dtype.itemsize}")) if a.dtype.itemsize in (1, 2, 4, 8) else None
+    if bits is None or a.ndim != 2:
+        return (id(a), a.shape, a.dtype.str, a.tobytes())
+    bits = bits.astype(np.uint64, copy=False)
+    return (a.shape, a.dtype.str, bits.sum(axis=0).tobytes(), bits.sum(axis=1).tobytes())
+
+
+class _FMCache:
+    """Per-process cache of hc_atmgrid_splinefm_jwst_ifu_cal for one data object (see the comment above)."""
+
+    def __init__(self):
+        self.owner = None  # weak reference to the data object
+        self.sky = None
+        self.sky_fingerprint = None
+        self.rows = OrderedDict()  # key -> (copy of the row wavelengths, finite column map, values, references)
+        self.nbytes = 0
+
+    def bind(self, cubeobj):
+        """Use the cache for this data object (reset it if it was used for another one). False if not possible."""
+        if self.owner is not None and self.owner() is cubeobj:
+            return True
+        self.__init__()
+        try:
+            self.owner = weakref.ref(cubeobj)
+        except TypeError:
+            return False
+        return True
+
+    def sky_index(self, x, y):
+        fingerprint = (_array_fingerprint(x), _array_fingerprint(y))
+        if self.sky is None or self.sky_fingerprint != fingerprint:
+            self.sky = _SkyIndex(x, y)
+            self.sky_fingerprint = fingerprint
+        return self.sky
+
+    def row_values(self, key, references, wvs, row, func):
+        """func(wvs[row, :]) restricted to the columns with a finite wavelength, from the cache if possible.
+        Returns (col_map, values): values[col_map[c]] is func(wvs[row, :])[c] for a column c with a finite wavelength
+        (col_map[c] = -1 otherwise)."""
+        wv_row = wvs[row, :]
+        full_key = key + (row,)
+        entry = self.rows.get(full_key)
+        if entry is not None and np.array_equal(entry[0], wv_row, equal_nan=True):
+            self.rows.move_to_end(full_key)
+            return entry[1], entry[2]
+        values_full = np.asarray(func(wv_row))
+        finite_cols = np.flatnonzero(np.isfinite(wv_row))
+        col_map = np.full(wv_row.shape[0], -1, dtype=np.intp)
+        col_map[finite_cols] = np.arange(finite_cols.size)
+        values = np.ascontiguousarray(values_full[finite_cols])
+        if entry is not None:
+            self.nbytes -= entry[0].nbytes + entry[1].nbytes + entry[2].nbytes
+            del self.rows[full_key]
+        entry = (np.array(wv_row, copy=True), col_map, values, references)
+        self.rows[full_key] = entry
+        self.nbytes += entry[0].nbytes + entry[1].nbytes + entry[2].nbytes
+        while self.nbytes > _ROW_CACHE_MAX_BYTES and len(self.rows) > 1:
+            _, old = self.rows.popitem(last=False)
+            self.nbytes -= old[0].nbytes + old[1].nbytes + old[2].nbytes
+        return col_map, values
+
+
+_FM_CACHE = _FMCache()
+
+
+def _spline_key(spline):
+    """Key of a Spline1D for its model matrix (get_spline_model): type, basis, degree and nodes, by value."""
+    nodes = tuple(np.asarray(n, dtype=float).tobytes() for n in spline.nodes_list)
+    return ("spline", type(spline).__qualname__, spline.basis, spline.degree, spline.is_segmented, nodes)
+
+
+def _gather_row_values(col_map, values, cols):
+    """values of the columns cols of a row from _FMCache.row_values, or None if one of them is not cached (wavelength
+    not finite: the caller then evaluates the row directly)."""
+    positions = col_map[cols]
+    if np.any(positions < 0):
+        return None
+    return values[positions]
+
+
+def _assemble_csr(row_pieces, comp_model, Nd, N_cols, Nrows, N_nodes, N_KL):
+    """CSR model matrix from the values of each detector row, built directly. The pixels are sorted by detector row and
+    the columns of a pixel are already in increasing order (planet, spline of its row, KL modes of its row), so the CSR
+    arrays are concatenations: the result is the canonical CSR matrix (sorted indices, explicit zeros kept until
+    eliminate_zeros), identical to the one built from the (row, column, value) triplets by scipy, without its sort."""
+    covered = sum(piece[0].size for piece in row_pieces)
+    contiguous = all(np.array_equal(piece[0], np.arange(piece[0][0], piece[0][0] + piece[0].size))
+                     for piece in row_pieces)
+    ordered = all(a[0][-1] < b[0][0] for a, b in zip(row_pieces[:-1], row_pieces[1:]))
+    if covered == Nd and contiguous and ordered and (len(row_pieces) == 0 or row_pieces[0][0][0] == 0):
+        data_pieces, index_pieces, nnz_pieces = [], [], []
+        for pixels, _k, values, KL_block in row_pieces:
+            n_cols_row = 1 + N_nodes + (N_KL if KL_block is not None else 0)
+            block = np.empty((pixels.size, n_cols_row), dtype=np.result_type(comp_model, values))
+            block[:, 0] = comp_model[pixels]
+            block[:, 1:1 + N_nodes] = values
+            cols = [np.zeros(1, dtype=np.intp), 1 + _k * N_nodes + np.arange(N_nodes)]
+            if KL_block is not None:
+                block[:, 1 + N_nodes:] = KL_block
+                cols.append(1 + Nrows * N_nodes + _k * N_KL + np.arange(N_KL))
+            data_pieces.append(block.ravel())
+            index_pieces.append(np.tile(np.concatenate(cols), pixels.size))
+            nnz_pieces.append(np.full(pixels.size, n_cols_row, dtype=np.intp))
+        if len(row_pieces) == 0:
+            data, indices, nnz = np.zeros(0, dtype=comp_model.dtype), np.zeros(0, dtype=np.intp), np.zeros(0, np.intp)
+        else:
+            data, indices, nnz = np.concatenate(data_pieces), np.concatenate(index_pieces), np.concatenate(nnz_pieces)
+        indptr = np.concatenate([[0], np.cumsum(nnz)])
+        return sparse.csr_matrix((data, indices, indptr), shape=(Nd, N_cols))
+    # general case (not expected): from the (row, column, value) triplets
+    block_rows, block_cols, block_vals = [], [], []
+    for pixels, _k, values, KL_block in row_pieces:
+        block_rows.append(np.repeat(pixels, N_nodes))
+        block_cols.append(np.tile(1 + _k * N_nodes + np.arange(N_nodes), pixels.size))
+        block_vals.append(values.ravel())
+        if KL_block is not None:
+            block_rows.append(np.repeat(pixels, N_KL))
+            block_cols.append(np.tile(1 + Nrows * N_nodes + _k * N_KL + np.arange(N_KL), pixels.size))
+            block_vals.append(KL_block.ravel())
+    block_rows.append(np.arange(Nd))
+    block_cols.append(np.zeros(Nd, dtype=int))
+    block_vals.append(comp_model)
+    return sparse.csr_matrix((np.concatenate(block_vals), (np.concatenate(block_rows), np.concatenate(block_cols))),
+                             shape=(Nd, N_cols))
+
+
 def _create_nodes(cubeobj, nodes):
     """
     Manage all the different cases to define the spline (int, list of nodes, list of lists, or Spline1D).
@@ -316,7 +517,7 @@ def hc_atmgrid_splinefm_jwst_ifu_cal(nonlin_paras, cubeobj,
              atm_grid=None, atm_grid_wvs=None, star_func=None, radius_as=0.2, nodes=20,
              badpixfraction=0.75, fix_parameters=None, Nrows_max=200, detec_KLs=None, wvs_KLs_f=None,
              regularization=None, reg_mean_map=None, reg_std_map=None, stellar_features0=None, use_stpsf=True,
-             fix_fitting_region_around_xy=None, local_selection=True, sparse_output=True):
+             fix_fitting_region_around_xy=None, local_selection=True, sparse_output=True, use_cache=True):
     """
     The model matrix M is a scipy sparse matrix (CSR; fitfm supports it), built directly, and the planet and star
     spectra are evaluated only on the pixels near the position (within 3 x radius_as, in the selected detector rows):
@@ -324,6 +525,10 @@ def hc_atmgrid_splinefm_jwst_ifu_cal(nonlin_paras, cubeobj,
     processes (the dense M, ~0.5% non-zero, made each fit allocate ~1 GB; user, 2026-12-22). MIRI data and detec_KLs
     use the dense version (_hc_atmgrid_splinefm_jwst_ifu_cal_dense). sparse_output=False returns M as a dense array;
     local_selection=False evaluates the spectra on the whole detector.
+    use_cache=True (default, with local_selection=True): the quantities that do not depend on the position or the RV
+    (spline basis, KL modes and star spectrum of each detector row, sky index of the pixels) are computed once and kept
+    within the process for the following calls, see _FMCache. Same outputs to the last bit; use_cache=False computes
+    everything at each call.
     For high-contrast companions (planet + speckles).
     Function to create the model matrix M ([Planet spectrum, Star spectrum * M_spline]), the input data 1d vector d and the noise 1d vector.
     Regularization matrix can be added to the model M with the reg_mean_map and reg_std_map parameters.
@@ -430,32 +635,66 @@ def hc_atmgrid_splinefm_jwst_ifu_cal(nonlin_paras, cubeobj,
         return spec.to(u.MJy).value
 
     if fix_fitting_region_around_xy is None:
-        dist2comp_as = np.sqrt((ra_array - comp_dra_as) ** 2 + (dec_array - comp_ddec_as) ** 2)
+        center_x, center_y = comp_dra_as, comp_ddec_as
     else:
-        fix_x, fix_y = fix_fitting_region_around_xy
-        dist2comp_as = np.sqrt((ra_array - fix_x) ** 2 + (dec_array - fix_y) ** 2)
+        center_x, center_y = fix_fitting_region_around_xy
 
-    mask_comp = dist2comp_as < radius_as
-    larger_mask_comp = dist2comp_as < 3 * radius_as
-    mask_vec = np.nansum(mask_comp, axis=1) >= 50
-    rows_ids = np.where(mask_vec)[0]
-    new_mask = np.tile(mask_vec[:, None], (1, nx))
+    cache = _FM_CACHE if (use_cache and local_selection and _FM_CACHE.bind(cubeobj)) else None
+    # The star spectrum is cached per detector row only for interp1d interpolators (values independent of the other
+    # wavelengths of the call); the KL modes and the spline basis are always evaluated on whole rows, as before.
+    cache_star = cache is not None and isinstance(star_func, interp1d)
+    star_c = None
+    if cache is not None:
+        # Same selection as below, with the distance computed only for the pixels of the sky cells near the position
+        # (a superset of the pixels within 3 x radius_as); the selected pixels and their order are the same.
+        near = cache.sky_index(ra_array, dec_array).pixels_near(center_x, center_y, max(radius_as, 3 * radius_as))
+        dist_near = np.sqrt((ra_array.ravel()[near] - center_x) ** 2 + (dec_array.ravel()[near] - center_y) ** 2)
+        rows_near = near // nx
+        mask_vec = np.bincount(rows_near[dist_near < radius_as], minlength=ny) >= 50
+        rows_ids = np.where(mask_vec)[0]
+        candidate_flat = np.sort(near[(dist_near < 3 * radius_as) & mask_vec[rows_near]])
+        candidate = (candidate_flat // nx, candidate_flat % nx)
+        N_candidates = candidate_flat.size
+        if cache_star:
+            # star spectrum of the candidate pixels from the per-row cache (rows are contiguous in candidate)
+            row_bounds = np.searchsorted(candidate[0], np.concatenate([rows_ids, [ny]]))
+            star_pieces = []
+            for _k, row in enumerate(rows_ids):
+                cols = candidate[1][row_bounds[_k]:row_bounds[_k + 1]]
+                col_map, values = cache.row_values(("star", id(star_func)), star_func, wvs, row, star_func)
+                gathered = _gather_row_values(col_map, values, cols)
+                star_pieces.append(gathered if gathered is not None else star_func(wvs[row, cols]))
+            if len(star_pieces) > 0:
+                star_c = np.concatenate(star_pieces)
+    else:
+        dist2comp_as = np.sqrt((ra_array - center_x) ** 2 + (dec_array - center_y) ** 2)
+        mask_comp = dist2comp_as < radius_as
+        larger_mask_comp = dist2comp_as < 3 * radius_as
+        mask_vec = np.nansum(mask_comp, axis=1) >= 50
+        rows_ids = np.where(mask_vec)[0]
+        new_mask = np.tile(mask_vec[:, None], (1, nx))
+        N_candidates = int(np.sum(new_mask * larger_mask_comp))
+        if local_selection:
+            candidate = np.where(new_mask & larger_mask_comp)
 
     if local_selection:
         # Change 1: candidate pixels first (cheap geometric selection), then the finite checks and the spectra on them
-        candidate = np.where(new_mask & larger_mask_comp)
         wv_c = wvs[candidate]
         comp_spec_c = get_comp_spec(wv_c)
+        if star_c is None:
+            star_c = star_func(wv_c)
         keep = (np.isfinite(data[candidate]) & np.isfinite(noise[candidate]) & np.isfinite(bad_pixels[candidate])
-                & np.isfinite(comp_spec_c) & np.isfinite(star_func(wv_c)) & (noise[candidate] != 0))
+                & np.isfinite(comp_spec_c) & np.isfinite(star_c) & (noise[candidate] != 0))
         where_trace_finite = (candidate[0][keep], candidate[1][keep])
         comp_spec = comp_spec_c[keep]
+        star_w = star_c[keep]
     else:
         comp_spec_full = get_comp_spec(wvs)
         finite_mask = (np.isfinite(data) & np.isfinite(noise) & np.isfinite(bad_pixels)
                        & np.isfinite(comp_spec_full) & np.isfinite(star_func(wvs)))
         where_trace_finite = np.where(finite_mask & new_mask & larger_mask_comp & (noise != 0))
         comp_spec = comp_spec_full[where_trace_finite]
+        star_w = None
 
     Nrows = np.size(rows_ids)
     Nd = np.size(where_trace_finite[0])
@@ -474,7 +713,7 @@ def hc_atmgrid_splinefm_jwst_ifu_cal(nonlin_paras, cubeobj,
 
     spline, N_nodes = _create_nodes(cubeobj, nodes)
     N_linpara = 1
-    if np.size(where_trace_finite[0]) <= (1 - badpixfraction) * np.sum(new_mask * larger_mask_comp):
+    if np.size(where_trace_finite[0]) <= (1 - badpixfraction) * N_candidates:
         print(f"WARNING: Too many bad pixels in the tested window dra={comp_dra_as} arcsec, ddec={comp_ddec_as} arcsec")
         return np.array([]), np.array([]).reshape(0, N_linpara), np.array([]), extra_outputs
 
@@ -486,27 +725,40 @@ def hc_atmgrid_splinefm_jwst_ifu_cal(nonlin_paras, cubeobj,
     N_KL = len(wvs_KLs_f) if wvs_KLs_f is not None else 0
     N_KL_tot = N_KL
 
+    # star_func(w) is star_c[keep] (same values: star_func was called on these wavelengths, or taken from the per-row
+    # cache only for interp1d interpolators, whose values do not depend on the other wavelengths of the call)
+    star_w_values = star_w if (cache_star and star_w is not None) else star_func(w)
     if stellar_features0 is None:
-        stellar_features = star_func(w)
+        stellar_features = star_w_values
     else:
-        stellar_features = stellar_features0[where_trace_finite] * star_func(w)
+        stellar_features = stellar_features0[where_trace_finite] * star_w_values
 
-    # Change 2: lists of (data index, column, value) blocks, assembled into a sparse matrix at the end.
+    # Change 2: blocks of values (one per detector row), assembled into a sparse matrix at the end.
     # Columns: 0 planet, 1 + k*N_nodes + j speckle spline of row k, 1 + Nrows*N_nodes + k*N_KL + l KL mode l of row k.
-    block_rows, block_cols, block_vals = [], [], []
+    # row_pieces: (data indices of the row's pixels, k, spline values, KL values or None)
+    row_pieces = []
     if wvs_KLs_f is not None:
         max_val_KLs = [np.nanmax(np.abs(KL_f(np.linspace(np.nanmin(w), np.nanmax(w), 2000)))) for KL_f in wvs_KLs_f]
+    if cache is not None:
+        spline_key = _spline_key(spline)
+        if wvs_KLs_f is not None:
+            KL_key = ("KL",) + tuple(id(KL_f) for KL_f in wvs_KLs_f)
+            KL_eval = lambda wv_row: np.stack([KL_f(wv_row) for KL_f in wvs_KLs_f], axis=1)
     for _k in range(Nrows):
         where_finite_and_in_row = np.where(where_trace_finite[0] == rows_ids[_k])[0]
         if np.size(where_finite_and_in_row) == 0:
             continue
-        M_spline = spline.get_spline_model(wvs[rows_ids[_k], :])
-        selec_M_spline = M_spline[where_trace_finite[1][where_finite_and_in_row], :]
+        cols_in_row = where_trace_finite[1][where_finite_and_in_row]
+        selec_M_spline = None
+        if cache is not None:
+            col_map, values = cache.row_values(spline_key, spline, wvs, rows_ids[_k], spline.get_spline_model)
+            selec_M_spline = _gather_row_values(col_map, values, cols_in_row)  # a copy (fancy indexing)
+        if selec_M_spline is None:
+            M_spline = spline.get_spline_model(wvs[rows_ids[_k], :])
+            selec_M_spline = M_spline[cols_in_row, :]
         selec_M_spline, removed_modes = spline.prune_modes(selec_M_spline, return_mask=True)
         values = selec_M_spline * stellar_features[where_finite_and_in_row, None]
-        block_rows.append(np.repeat(where_finite_and_in_row, N_nodes))
-        block_cols.append(np.tile(1 + _k * N_nodes + np.arange(N_nodes), where_finite_and_in_row.size))
-        block_vals.append(values.ravel())
+        KL_block = None
         if regularization == "user" and reg_mean_map is not None and reg_std_map is not None:
             d_reg_speckles[_k, :] = reg_mean_map[rows_ids[_k], :]
             s_reg_speckles[_k, :] = reg_std_map[rows_ids[_k], :]
@@ -517,15 +769,21 @@ def hc_atmgrid_splinefm_jwst_ifu_cal(nonlin_paras, cubeobj,
 
         if wvs_KLs_f is not None and np.size(where_finite_and_in_row) > N_KL_tot:
             KL_block = np.zeros((where_finite_and_in_row.size, N_KL))
+            KL_selec = None
+            if cache is not None:
+                # KL_f(wvs[row, :]) for all the KL modes, from the cache (same calls as below, stacked as columns)
+                col_map, KL_values = cache.row_values(KL_key, tuple(wvs_KLs_f), wvs, rows_ids[_k], KL_eval)
+                KL_selec = _gather_row_values(col_map, KL_values, cols_in_row)
             for KLid, KL_f in enumerate(wvs_KLs_f):
                 max_val_KL = max_val_KLs[KLid]
-                selec_KL_vec = KL_f(wvs[rows_ids[_k], :])[where_trace_finite[1][where_finite_and_in_row]]
+                if KL_selec is not None:
+                    selec_KL_vec = KL_selec[:, KLid]
+                else:
+                    selec_KL_vec = KL_f(wvs[rows_ids[_k], :])[cols_in_row]
                 if not ((np.nanmax(np.abs(selec_KL_vec)) < 1e-2 * max_val_KL)
                         or (np.sum(selec_KL_vec > (1e-2 * max_val_KL)) <= N_KL_tot)):
                     KL_block[:, KLid] = selec_KL_vec
-            block_rows.append(np.repeat(where_finite_and_in_row, N_KL))
-            block_cols.append(np.tile(1 + Nrows * N_nodes + _k * N_KL + np.arange(N_KL), where_finite_and_in_row.size))
-            block_vals.append(KL_block.ravel())
+        row_pieces.append((where_finite_and_in_row, _k, values, KL_block))
 
     comp_model = cubeobj.webbpsf_interp((x - comp_dra_as) * cubeobj.breads_header['WBPSFWV0'] / w,
                                         (y - comp_ddec_as) * cubeobj.breads_header['WBPSFWV0'] / w)
@@ -533,13 +791,9 @@ def hc_atmgrid_splinefm_jwst_ifu_cal(nonlin_paras, cubeobj,
         rescale_flux = np.nansum(pixarea_steradians[where_trace_finite] * comp_model) / np.nansum(comp_model)
         comp_model /= rescale_flux
     comp_model = comp_model * comp_spec / 1e12
-    block_rows.append(np.arange(Nd))
-    block_cols.append(np.zeros(Nd, dtype=int))
-    block_vals.append(comp_model)
 
     N_cols = 1 + Nrows * N_nodes + Nrows * N_KL
-    M = sparse.csr_matrix((np.concatenate(block_vals), (np.concatenate(block_rows), np.concatenate(block_cols))),
-                          shape=(Nd, N_cols))
+    M = _assemble_csr(row_pieces, comp_model, Nd, N_cols, Nrows, N_nodes, N_KL)
     M.eliminate_zeros()  # the dense original has exact zeros there too
     if not sparse_output:
         M = M.toarray()
