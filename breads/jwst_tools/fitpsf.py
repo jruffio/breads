@@ -203,17 +203,20 @@ def fitpsf(dataobj, ref_dataobj = None,
     _e = dataobj.noise
     _bp = dataobj.bad_pixels
     # Optional rectangular mask in IFU coordinates: the pixels outside are treated as bad pixels in the fit
+    outside_ifu_box = None
     if ifu_x_min is not None or ifu_x_max is not None or ifu_y_min is not None or ifu_y_max is not None:
-        _bp = np.array(_bp, dtype=float)
+        outside_ifu_box = np.zeros(np.shape(_x), dtype=bool)
         with np.errstate(invalid="ignore"):
             if ifu_x_min is not None:
-                _bp[~(_x > ifu_x_min)] = np.nan
+                outside_ifu_box |= ~(_x > ifu_x_min)
             if ifu_x_max is not None:
-                _bp[~(_x < ifu_x_max)] = np.nan
+                outside_ifu_box |= ~(_x < ifu_x_max)
             if ifu_y_min is not None:
-                _bp[~(_y > ifu_y_min)] = np.nan
+                outside_ifu_box |= ~(_y > ifu_y_min)
             if ifu_y_max is not None:
-                _bp[~(_y < ifu_y_max)] = np.nan
+                outside_ifu_box |= ~(_y < ifu_y_max)
+        _bp = np.array(_bp, dtype=float)
+        _bp[outside_ifu_box] = np.nan
     if ref_dataobj is not None:
         _psfX, _psfY = ref_dataobj.get_ifu_coords()
         _psfs = ref_dataobj.data
@@ -285,6 +288,14 @@ def fitpsf(dataobj, ref_dataobj = None,
         # Get the median pixel area for the point source
         rescale_flux = np.nansum(dataobj.area2d*bestfit_model)/np.nansum(bestfit_model)
         bestfit_paras[:,:,0:2] *= rescale_flux # convert from MJy/sr to MJy
+
+    # Pixels outside the IFU rectangle were not fitted (bad pixels for the fit), but the model of each sector is
+    # written for all its pixels, bad or not (so that bad pixels inside an IWA/OWA annulus get a model). Remove the
+    # model and residuals outside the rectangle, so that the saved arrays and the plots only show the fitted region, as
+    # with IWA/OWA. Done after the flux rescaling above, so the fitted values are unchanged.
+    if outside_ifu_box is not None:
+        bestfit_model[outside_ifu_box] = np.nan
+        residuals[outside_ifu_box] = np.nan
 
     # convert best fit coords from ifu coordinates to the original ones
     for k in range(bestfit_paras.shape[0]):
