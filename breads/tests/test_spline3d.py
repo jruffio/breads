@@ -788,3 +788,64 @@ def test_prune_modes_decorrelation_blocked():
             kept = np.zeros(n_cols, dtype=bool)
             kept[order[_greedy_decorrelation_blocked(gram_n[np.ix_(order, order)], 1e-2, block=block)]] = True
             np.testing.assert_array_equal(~kept, ref)
+
+
+def _write_random_spline3d_file(filename, sp, rng, with_merr=True):
+    """Write a 3D spline file (as read by evaluate_3dspline) with random parameters, a few of them NaN (not fitted)."""
+    paras = rng.normal(size=sp.params_shape).astype(np.float32)
+    paras[rng.random(sp.params_shape) < 0.05] = np.nan
+    paras_err = (0.1 + rng.random(sp.params_shape)).astype(np.float32)
+    hdr = fits.Header({"WV_REF": 4.5})
+    sp.update_header(hdr)
+    hdus = [fits.PrimaryHDU(), fits.ImageHDU(paras, name="SPLINE_PARAS0"),
+            fits.ImageHDU(paras_err, name="SPLINE_PARAS0_ERR")]
+    if with_merr:
+        merr = (0.1 + rng.random(sp.params_shape)).astype(np.float32)
+        hdus.append(fits.ImageHDU(merr, name="SPLINE_PARAS0_MERR"))
+    fits.HDUList(hdus + sp.to_hdus() + [fits.ImageHDU(header=hdr, name="BREADS")]).writeto(filename)
+
+
+@pytest.mark.parametrize("basis", ["cardinal", "bspline", "bspline_nak", "catmull_rom"])
+def test_evaluate_3dspline_fast_same_results(tmp_path, basis):
+    """evaluate_3dspline(fast=True) (samples of the stamps selected once, design matrix only where the stamp model is
+    used, sparse for the local bases) gives the same model and model error as the original implementation, on a point
+    cloud with NaN coordinates, NaN stellar features, samples outside of the nodes, NaN parameters and a flux scaling
+    with wavelength, and on a regular grid (evaluate_3dspline_grid, as in create_BreadsPSF), serial and parallel."""
+    from breads.jwst_tools.splines import evaluate_3dspline_grid
+    rng = np.random.default_rng(5)
+    sp = Spline3D(np.linspace(4.0, 5.0, 4), np.arange(-0.6, 0.6001, 0.05), np.arange(-0.6, 0.6001, 0.05),
+                  basis=basis, stamp_size=(0.3, 0.3), flux_wv_power=2)
+    fn = os.path.join(tmp_path, "sp3d.fits")
+    _write_random_spline3d_file(fn, sp, rng)
+
+    # Point cloud: some samples beyond the nodes, some NaN coordinates, some NaN stellar features
+    shape = (50, 200)
+    ifux = rng.uniform(-0.8, 0.8, shape)
+    ifuy = rng.uniform(-0.8, 0.8, shape)
+    wvs = rng.uniform(3.9, 5.1, shape)
+    ifux[rng.random(shape) < 0.01] = np.nan
+    stellar_features = 1 + 0.1 * np.sin(20 * wvs)
+    stellar_features[rng.random(shape) < 0.01] = np.nan
+
+    def check_same(new, old):
+        np.testing.assert_array_equal(np.isnan(new), np.isnan(old))
+        good = np.isfinite(old)
+        assert np.sum(good) > 0.3 * good.size  # enough samples within the nodes
+        np.testing.assert_allclose(new[good], old[good], rtol=1e-6, atol=1e-6 * np.max(np.abs(old[good])))
+
+    model_old, err_old = evaluate_3dspline(ifux, ifuy, wvs, fn, stellar_features=stellar_features, max_cores=1,
+                                           fast=False)
+    model_new, err_new = evaluate_3dspline(ifux, ifuy, wvs, fn, stellar_features=stellar_features, max_cores=1,
+                                           fast=True)
+    check_same(model_new, model_old)
+    check_same(err_new, err_old)
+
+    # Regular grid, as in create_BreadsPSF, serial and with 2 processes
+    x_vec = np.arange(-0.7, 0.7, 0.02)
+    y_vec = np.arange(-0.7, 0.7, 0.03)
+    wv_sampling = np.linspace(4.0, 5.0, 20)
+    model_old, err_old = evaluate_3dspline_grid(x_vec, y_vec, wv_sampling, fn, max_cores=1, fast=False)
+    for max_cores in [1, 2]:
+        model_new, err_new = evaluate_3dspline_grid(x_vec, y_vec, wv_sampling, fn, max_cores=max_cores, fast=True)
+        check_same(model_new, model_old)
+        check_same(err_new, err_old)

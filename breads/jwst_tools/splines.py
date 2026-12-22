@@ -926,6 +926,81 @@ def _task_evaluate_3dspline(paras):
     return
 
 
+def _task_evaluate_3dspline_fast(paras):
+    """
+    Same as _task_evaluate_3dspline (evaluate the 3D spline in one stamp and write the model and its error into the
+    shared arrays), but faster, for evaluate_3dspline with fast=True:
+    - the samples of the extended stamp were selected once in the parent process (_stamp_pixel_indices), so the stamp
+      does not scan all the samples of the data;
+    - the design matrix is only computed at the samples of the inner region of the stamp, the only ones that are
+      written (the other samples of the extended stamp only count for the minimum number of samples, as before);
+    - Catmull-Rom and B-spline bases: sparse design matrix (each sample depends on (degree + 1)^3 = 64 parameters of
+      the stamp, out of about a thousand), with the same non-zero values as the dense one. The cardinal basis has no
+      local support, so its design matrix stays dense.
+    The model and its error are the same as with _task_evaluate_3dspline, up to the rounding errors of the sums.
+    """
+    stamp_ids, spline3d, types_tuple, stamp_pixels = paras
+    mp_float_type, mp_bp_type = types_tuple
+
+    noise_np = _arraytonumpy(shared_noise, shared_data_shape, dtype=mp_float_type)
+    wvs_np = _arraytonumpy(shared_wvs, shared_data_shape, dtype=mp_float_type)
+    scaled_x_np = _arraytonumpy(shared_scaled_x, shared_data_shape, dtype=mp_float_type)
+    scaled_y_np = _arraytonumpy(shared_scaled_y, shared_data_shape, dtype=mp_float_type)
+    stellar_features_np = _arraytonumpy(shared_stellar_features, shared_data_shape, dtype=mp_float_type)
+    bestfit_model_np = _arraytonumpy(shared_bestfit_model, shared_data_shape, dtype=mp_float_type)
+
+    spline3d_paras_np = _arraytonumpy(shared_spline3d_paras, shared_spline3d_paras_shape, dtype=mp_float_type)
+    spline3d_merr_paras_np = _arraytonumpy(shared_spline3d_merr_paras, shared_spline3d_paras_shape, dtype=mp_float_type)
+
+    k0,k1,k2,k3,l0,l1,l2,l3,m0,m1 = stamp_ids
+    sw, sy, sx = spline3d.stamp_param_slices(stamp_ids)
+
+    # Same minimum number of samples in the extended stamp as _task_evaluate_3dspline
+    N_pix_threshold = 3
+    if np.size(stamp_pixels) < N_pix_threshold:
+        return
+
+    # Flat views of the shared arrays (no copy): the samples are addressed by their flat indices
+    x_flat = scaled_x_np.reshape(-1)
+    y_flat = scaled_y_np.reshape(-1)
+    w_flat = wvs_np.reshape(-1)
+
+    # Keep the samples of the inner region of the stamp: the model of this stamp is only used there
+    inner = spline3d.stamp_inner_mask(stamp_ids, x_flat[stamp_pixels], y_flat[stamp_pixels], w_flat[stamp_pixels])
+    inner_pixels = stamp_pixels[inner]
+    if inner_pixels.size == 0:
+        return
+    _x = x_flat[inner_pixels]
+    _y = y_flat[inner_pixels]
+    _w = w_flat[inner_pixels]
+    _sf = stellar_features_np.reshape(-1)[inner_pixels]
+
+    paras_stamp = np.ravel(spline3d_paras_np[m0,m1,sw,sy,sx])
+    merr_paras_stamp = np.ravel(spline3d_merr_paras_np[m0,m1,sw,sy,sx])
+
+    if spline3d.basis == "cardinal":
+        # Dense design matrix, as in _task_evaluate_3dspline
+        M = spline3d.design_matrix(stamp_ids, _x, _y, _w) * _sf[:, None]
+        m = np.dot(M, paras_stamp)
+        merr = np.dot(M, merr_paras_stamp)
+    else:
+        # Sparse design matrix (Catmull-Rom and B-splines). Each row is multiplied by the stellar features of its
+        # sample, which gives the same matrix elements as the dense M * stellar_features above.
+        M_3dspline = spline3d.design_matrix_sparse(stamp_ids, _x, _y, _w)
+        row_factors = np.repeat(_sf.astype(M_3dspline.dtype), np.diff(M_3dspline.indptr))
+        M = sparse.csr_matrix((M_3dspline.data * row_factors, M_3dspline.indices, M_3dspline.indptr),
+                              shape=M_3dspline.shape)
+        # The parameters are float32: compute the sums in float64, as np.dot does with the dense float64 matrix
+        m = M @ paras_stamp.astype(np.float64)
+        merr = M @ merr_paras_stamp.astype(np.float64)
+    if spline3d.is_bspline:
+        merr = np.clip(merr, 0, None)
+
+    bestfit_model_np.reshape(-1)[inner_pixels] = m
+    noise_np.reshape(-1)[inner_pixels] = merr
+    return
+
+
 def polynomial_fit_weights(wv_fit, wv_eval, degree):
     """
     Weights w such that the least-squares polynomial of the given degree through the points (wv_fit[k], v[k]),
@@ -1246,20 +1321,21 @@ def extrapolate_3dspline_edge_paras(wv_positions, paras, paras_err, paras_merr, 
     return new_paras, new_paras_err, new_paras_merr
 
 
-def evaluate_3dspline_grid(x_vec,y_vec,wv_sampling,spline3d_filename,max_cores = 1):
+def evaluate_3dspline_grid(x_vec,y_vec,wv_sampling,spline3d_filename,max_cores = 1, fast=True):
     """Evaluate a 3D spline file (see evaluate_3dspline) on a regular (wv, y, x) grid. Returns (model, error) cubes."""
     wv_grid,y_grid,x_grid = np.meshgrid(wv_sampling,y_vec,x_vec,indexing='ij' )
-    return evaluate_3dspline(x_grid,y_grid,wv_grid,spline3d_filename,stellar_features=None,max_cores=max_cores)
+    return evaluate_3dspline(x_grid,y_grid,wv_grid,spline3d_filename,stellar_features=None,max_cores=max_cores,
+                             fast=fast)
 
 
-def evaluate_3dspline_pointcloud(dataobj, spline3d_filename,stellar_features=None, max_cores=1):
+def evaluate_3dspline_pointcloud(dataobj, spline3d_filename,stellar_features=None, max_cores=1, fast=True):
     """Evaluate a 3D spline file (see evaluate_3dspline) at the IFU coordinates and wavelengths of a data object."""
     ifux,ifuy = dataobj.get_ifu_coords()
     return evaluate_3dspline(ifux,ifuy, dataobj.wavelengths, spline3d_filename,
-                             stellar_features=stellar_features, max_cores=max_cores)
+                             stellar_features=stellar_features, max_cores=max_cores, fast=fast)
 
 
-def evaluate_3dspline(ifux,ifuy,wvs,spline3d_filename,stellar_features=None,max_cores = 1):
+def evaluate_3dspline(ifux,ifuy,wvs,spline3d_filename,stellar_features=None,max_cores = 1, fast=True):
     """
     Evaluate a 3D spline saved in a FITS file (3D spline products of JWST_IFUs, or BreadsPSF files) at the samples
     (ifux, ifuy, wvs). The basis, nodes, stamp layout and reference wavelength are read from the file.
@@ -1276,6 +1352,13 @@ def evaluate_3dspline(ifux,ifuy,wvs,spline3d_filename,stellar_features=None,max_
         Multiplicative factor applied to the model. Default is ones.
     max_cores : int
         Number of processes.
+    fast : bool
+        True (default, 2026-12-22): faster implementation (_task_evaluate_3dspline_fast), with the same results up to
+        the rounding errors of the sums (False: original implementation, _task_evaluate_3dspline):
+        - the samples of each stamp are selected once in the parent process (_stamp_pixel_indices, as in
+          fit_3dspline) instead of testing all the samples for every stamp, and stamps without samples are skipped;
+        - the design matrix of a stamp is only computed at the samples where its model is used (inner region);
+        - Catmull-Rom and B-spline bases: sparse design matrices (64 non-zero values per sample).
 
     Returns
     -------
@@ -1359,27 +1442,41 @@ def evaluate_3dspline(ifux,ifuy,wvs,spline3d_filename,stellar_features=None,max_
         noise_mp, wvs_mp, scaled_x_mp, scaled_y_mp, bp_mp,stellar_features_mp,bestfit_model_mp,
         spline3d_paras_mp, spline3d_paras_shape, None, spline3d_merr_paras_mp
     )
-    args_list = [(stamp_ids, spline3d, types_tuple) for stamp_ids in stamp_list]
+    if fast:
+        # Samples of each extended stamp, selected once for all the stamps. The tests are those of
+        # _task_evaluate_3dspline: inside the extended stamp, finite stellar features (the bad pixel map is all ones
+        # here; ones are passed as data and noise, so that the data and noise tests of the fit always pass).
+        stamp_pixels = _stamp_pixel_indices(spline3d, stamp_list, bp_np, bp_np, wvs_np, scaled_x_np, scaled_y_np,
+                                            bp_np, stellar_features_np)
+        # Stamps with too few samples do nothing (see _task_evaluate_3dspline_fast): not sent to the processes
+        args_list = [(stamp_ids, spline3d, types_tuple, pixels)
+                     for stamp_ids, pixels in zip(stamp_list, stamp_pixels) if np.size(pixels) >= 3]
+        task_func = _task_evaluate_3dspline_fast
+        init_func = _tpool_init_3dspline_no_hugepage  # see _set_numpy_madvise_hugepage
+    else:
+        args_list = [(stamp_ids, spline3d, types_tuple) for stamp_ids in stamp_list]
+        task_func = _task_evaluate_3dspline
+        init_func = _tpool_init_3dspline
 
     if max_cores <= 1:
         _tpool_init_3dspline(*_init_args)
 
         print("\tPerforming serial evaluate_3dspline...")
         for args_tuple in args_list:
-            _task_evaluate_3dspline(args_tuple)
+            task_func(args_tuple)
     else:
 
         ctx = mp.get_context("spawn")  # avoids unsafe fork after OpenMP init
         tpool = ctx.Pool(
             processes=max_cores,
-            initializer=_tpool_init_3dspline,
+            initializer=init_func,
             initargs=_init_args,
             maxtasksperchild=50
         )
 
         try:
             tasks = [
-                tpool.apply_async(_task_evaluate_3dspline, args=(args_tuple,))
+                tpool.apply_async(task_func, args=(args_tuple,))
                 for args_tuple in args_list
             ]
 
