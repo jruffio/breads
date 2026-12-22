@@ -270,6 +270,8 @@ def fitfm(nonlin_paras, dataobj, fm_func, fm_paras, bounds=None, scale_noise=Tru
                                                          scale_noise)
         if fast_fit is not None:
             paras, chi2, rchi2, noise_scaling, MTM_no_reg_fast, MTM_fast, c_and_lower_fast = fast_fit
+            # noise scaling sigma of the data rows in the second fit (1 without scale_noise), for the covariance below
+            data_scaling = noise_scaling if scale_noise else 1.0
             if scale_noise:
                 s = np.concatenate([s_no_reg * noise_scaling, s_reg])
                 # noise scaling is done, set to unity for later as no more scaling is necessary
@@ -294,7 +296,9 @@ def fitfm(nonlin_paras, dataobj, fm_func, fm_paras, bounds=None, scale_noise=Tru
 
             paras, _, residuals, chi2, rchi2, noise_scaling = _get_lsq_fit(M, d, _bounds, N_data=N_data)
 
+            data_scaling = 1.0  # noise scaling sigma of the data rows in the final fit, for the covariance below
             if scale_noise:
+                data_scaling = noise_scaling
                 M = np.concatenate([M_no_reg/noise_scaling, M_reg], axis=0)
                 d = np.concatenate([d_no_reg/noise_scaling, d_reg/s_reg])
                 s = np.concatenate([s_no_reg*noise_scaling, s_reg])
@@ -315,6 +319,13 @@ def fitfm(nonlin_paras, dataobj, fm_func, fm_paras, bounds=None, scale_noise=Tru
             MTM = 0.5 * (MTM + MTM.T)
             MTM_no_reg = np.dot(M_no_reg.T, M_no_reg)
             MTM_no_reg = 0.5 * (MTM_no_reg + MTM_no_reg.T)
+        # Covariance of the parameters: A^-1 (G / sigma^2) A^-1, with A = MTM = G / sigma^2 + priors the matrix of the
+        # final fit, G = M_no_reg^T M_no_reg the data part and sigma the noise scaling of the data rows in that fit
+        # (scale_noise; 1 otherwise). The data part in the middle must carry the same 1/sigma^2 as in A: without it the
+        # errors were sigma = sqrt(rchi2) times too large (breads-fast NOTE_method.md section 4, D. Mawet; checked with
+        # noise realizations in claude_test/20261222_fitfm_error_check; user, 2026-12-22). log|covphi| below uses the
+        # same matrix.
+        MTM_no_reg = MTM_no_reg / data_scaling ** 2
         try:
             # iMTM = np.linalg.inv(MTM)
             # covphi = np.dot(iMTM, np.dot(MTM_no_reg, iMTM.T))
@@ -746,13 +757,20 @@ def fit_arrow(d, M, s, column_blocks, d_reg=None, s_reg=None, scale_noise=True):
             paras_prior = _arrow_paras(system, sol, N_fit_paras)[prior_ids]
             chi2 = np.nansum(res_data ** 2) + np.nansum(((d_prior - paras_prior) / s_prior) ** 2)
             s_all = np.concatenate([s * noise_scaling, s_prior])
+            data_scaling = noise_scaling
             noise_scaling = 1
         else:
             s_all = np.concatenate([s, s_prior])
+            data_scaling = 1.0
         logdet_Sigma = np.sum(2 * np.log(s_all)) - logdet_reg_scale
-        # covariance A^-1 G A^-1, as fitfm (G: Gram matrix of the data, without priors and without the noise scaling)
+        # covariance A^-1 (G / sigma^2) A^-1, as fitfm (G: Gram matrix of the data without priors; sigma: noise scaling
+        # of the data rows in the final fit, 1 without scale_noise)
         var_s, var_blocks = _arrow_variances(system, sol, with_priors=True)
-        logdet_icovphi0 = 2 * sol["logdet"] - _arrow_logdet_gram(system) + logdet_para_scale
+        var_s = var_s / data_scaling ** 2
+        var_blocks = [v / data_scaling ** 2 for v in var_blocks]
+        n_gram = system["PP"].shape[0] + sum(block["G"].shape[0] for block in system["blocks"])  # size of G
+        logdet_gram_scaled = _arrow_logdet_gram(system) - n_gram * np.log(data_scaling ** 2)
+        logdet_icovphi0 = 2 * sol["logdet"] - logdet_gram_scaled + logdet_para_scale
 
     log_prob = ((N_fit_paras - N_data) / 2) * np.log(2 * np.pi) - 0.5 * logdet_Sigma - 0.5 * logdet_icovphi0 \
                - ((N_data - N_fit_paras) / 2) * np.log(noise_scaling ** 2) - 0.5 * chi2 / noise_scaling ** 2
