@@ -140,7 +140,9 @@ class JWST_IFUs(ABC):
         # Simplifying bad pixel map following convention in this package as: nan = bad, 1 = good
         self.bad_pixels = np.ones_like(self.data)
         # Pixels marked as "do not use" are marked as bad (nan = bad, 1 = good):
-        self.bad_pixels[np.where(untangle_dq(dq, verbose=self.verbose)[0, :, :])] = np.nan
+        # Only the "do not use" bit (bit 0) is needed: (dq & 1) > 0 is the same mask as untangle_dq(dq)[0] without
+        # building the 32 x 2048 x 2048 cube of all the bits (3.3 s -> 0.16 s per cal file; user, 2026-12-22)
+        self.bad_pixels[np.where((np.asarray(dq) & 1) > 0)] = np.nan
         self.bad_pixels[np.where(np.isnan(self.data))] = np.nan
         # Removing any data with zero noise
         where_zero_noise = np.where(self.noise == 0)

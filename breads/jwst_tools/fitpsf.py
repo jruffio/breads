@@ -50,9 +50,10 @@ def fitpsf(dataobj, ref_dataobj = None,
     stpsfs : np.array
         3D array of model PSFs. Needs to be defined on the same wv_sampling as dataobj.
     stpsfX : np.array
-        3D array of X coordinates for the model PSFs.
+        X coordinates of the model PSF samples: 3D array (one 2D grid per wavelength), or a 2D array shared by all
+        the wavelengths.
     stpsfY : np.array
-        3D array of Y coordinates for the model PSFs.
+        Same as stpsfX for the Y coordinates.
     out_filename : None
         If not None, save the best fit parameters and model to this filename as a fits file.
     IWA : float
@@ -138,8 +139,8 @@ def fitpsf(dataobj, ref_dataobj = None,
             print("Did not find a STPSF, computing it now, but it will take a while.")
             webbpsf_reload = dataobj.compute_webbpsf_model(save_utils=True, mppool= mppool)
         _, _, stpsfs, _, webbpsf_x, webbpsf_y, _, _ = webbpsf_reload
-        stpsfX = np.tile(webbpsf_x[None, :, :], (stpsfs.shape[0], 1, 1))
-        stpsfY = np.tile(webbpsf_y[None, :, :], (stpsfs.shape[0], 1, 1))
+        # same sample positions at every wavelength: one 2D grid, not a copy per wavelength (user, 2026-12-22)
+        stpsfX, stpsfY = webbpsf_x, webbpsf_y
         flipx = True
     elif use_breadspsf is not None and not (isinstance(use_breadspsf, bool) and not use_breadspsf):
         BREADS_DATA_ENV = os.getenv('BREADS_DATA')
@@ -163,8 +164,8 @@ def fitpsf(dataobj, ref_dataobj = None,
         if getattr(dataobj, "wv_sampling", None) is not None:
             if np.size(dataobj.wv_sampling) != np.size(_wv_sampling) or not np.allclose(dataobj.wv_sampling, _wv_sampling):
                 raise Exception("BreadsPSF wavelength sampling is different from the one in the data object.")
-        stpsfX = np.tile(psf_X[None, :, :], (stpsfs.shape[0], 1, 1))
-        stpsfY = np.tile(psf_Y[None, :, :], (stpsfs.shape[0], 1, 1))
+        # same sample positions at every wavelength: one 2D grid, not a copy per wavelength (user, 2026-12-22)
+        stpsfX, stpsfY = psf_X, psf_Y
         hdulist.close()
         flipx = False
 
@@ -218,6 +219,9 @@ def fitpsf(dataobj, ref_dataobj = None,
         _psfs = ref_dataobj.data
     else:
         _psfs, _psfX, _psfY = stpsfs, stpsfX, stpsfY
+    # PSF sample positions: one 2D grid shared by all the wavelengths (STPSF, BreadsPSF), or one grid per wavelength
+    # (3D stpsfX / stpsfY given by the caller, or ref_dataobj)
+    psf_grid_shared = ref_dataobj is None and np.ndim(_psfX) == 2 and np.ndim(_psfs) == 3
 
     # Define output model and residual arrays
     bestfit_model = np.full(dataobj.data.shape, np.nan)
@@ -231,7 +235,9 @@ def fitpsf(dataobj, ref_dataobj = None,
                                                 min_poll_interval=1):
             if not (debug_init <= wv_id < debug_end):
                 continue
-            paras = linear_interp, _psfs[wv_id], _psfX[wv_id], _psfY[wv_id], rotate_psf,flipx, \
+            psfX_wv = _psfX if psf_grid_shared else _psfX[wv_id]
+            psfY_wv = _psfY if psf_grid_shared else _psfY[wv_id]
+            paras = linear_interp, _psfs[wv_id], psfX_wv, psfY_wv, rotate_psf,flipx, \
                 _x[:, wv_id], _y[:, wv_id], _d[:, wv_id], _e[:,wv_id], _bp[:, wv_id], \
                 IWA, OWA, fit_centroid, fit_angle, init_paras, ann_width, padding, sector_area
             out = _fit_wpsf_task(paras)
@@ -248,8 +254,8 @@ def fitpsf(dataobj, ref_dataobj = None,
         output_lists = [o for o in progressbar.progressbar(mppool.imap(_fit_wpsf_task,
                                   zip(itertools.repeat(linear_interp),
                                       _psfs[debug_init:debug_end],
-                                      _psfX[debug_init:debug_end],
-                                      _psfY[debug_init:debug_end],
+                                      itertools.repeat(_psfX) if psf_grid_shared else _psfX[debug_init:debug_end],
+                                      itertools.repeat(_psfY) if psf_grid_shared else _psfY[debug_init:debug_end],
                                       itertools.repeat(rotate_psf),
                                       itertools.repeat(flipx),
                                       _x.T[debug_init:debug_end],
@@ -443,7 +449,12 @@ def _fit_wpsf_task(paras):
         # Fit the data to the function
         try:
             if fit_cen:
-                out = minimize(_fitpsf_costfunc, p0, args=(X, Y, Z, Zerr, webbpsf_interp), method="Nelder-Mead", bounds=None,
+                if not fit_angle and np.all(np.isfinite(Z)) and np.all(np.isfinite(Zerr)) and np.all(Zerr != 0):
+                    ivar = 1.0 / Zerr ** 2
+                    cost, cost_args = _fitpsf_costfunc_centroid, (X, Y, Z, Zerr, webbpsf_interp, ivar, Z * ivar)
+                else:
+                    cost, cost_args = _fitpsf_costfunc, (X, Y, Z, Zerr, webbpsf_interp)
+                out = minimize(cost, p0, args=cost_args, method="Nelder-Mead", bounds=None,
                                options={"xatol": np.inf, "fatol": chi20 * 1e-12, "maxiter": 5e3,
                                         "initial_simplex": initial_simplex, "disp": False})
                 if fit_angle:
@@ -600,6 +611,24 @@ def _psf_interpolator(wX, wY, wZ, linear_interp=True):
             return grid.with_values(wZ)
         return LinearNDInterpolator(_get_psf_triangulation(wX, wY), wZ, fill_value=0.0)
     return CloughTocher2DInterpolator(_get_psf_triangulation(wX, wY), wZ, fill_value=0.0)
+
+
+def _fitpsf_costfunc_centroid(paras, _x, _y, data, error, _webbpsf_interp, ivar, data_ivar):
+    """
+    Same chi2 as _fitpsf_costfunc for the centroid-only fit (paras = (Xc, Yc)), faster: no rotation call (the angle
+    is 0), inverse variance ivar = 1/error**2 and data * ivar precomputed once per wavelength, plain sums instead of
+    nansum (the caller only uses it when data and error are all finite). Falls back to _fitpsf_costfunc if the
+    interpolated PSF has non-finite values or for 3 parameters. Results differ from _fitpsf_costfunc only by rounding
+    (centroids within ~1e-8 arcsec; user, 2026-12-22).
+    """
+    if len(paras) != 2:
+        return _fitpsf_costfunc(paras, _x, _y, data, error, _webbpsf_interp)
+    znew = _webbpsf_interp(_x - paras[0], _y - paras[1])
+    if not np.all(np.isfinite(znew)):
+        return _fitpsf_costfunc(paras, _x, _y, data, error, _webbpsf_interp)
+    A = np.sum(data_ivar * znew) / np.sum(znew ** 2 * ivar)
+    res = data - A * znew
+    return np.sum(res ** 2 * ivar)
 
 
 def _fitpsf_costfunc(paras, _x, _y, data, error, _webbpsf_interp):
