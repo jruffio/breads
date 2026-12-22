@@ -1606,7 +1606,7 @@ class JWST_IFUs(ABC):
     def compute_starspectrum_contnorm_3dspline(self,  save_utils=False,max_cores=1,
                                                spec_R_sampling=None, threshold_badpix=100,
                                                spline3d=None, save_plots=True, prior3d=None, prior3d_kwargs=None,
-                                               fast=False):
+                                               fast=True):
         """ Compute star spectrum continuum normalized by 3d spline
 
         Parameters
@@ -1638,8 +1638,8 @@ class JWST_IFUs(ABC):
             0.1), radial_nsigma (default 5), prior_nsigma (default 10), faint_fraction (default 0.1).
         fast : bool
             Faster implementation of the 3D spline fit, same results up to the rounding errors (see
-            breads.jwst_tools.splines.fit_3dspline, keywords fast=True and solver="sparse"). Default False (original
-            implementation).
+            breads.jwst_tools.splines.fit_3dspline, keywords fast=True and solver="sparse"). Default True (user 2026-12-22); False: original
+            implementation.
 
         Returns
         -------
@@ -1841,7 +1841,7 @@ class JWST_IFUs(ABC):
                                          threshold_badpix=10,save_plots=True,iterative=False,
                                          only_identify_badpix = False,
                                          combined_contnorm_filename = None, prior3d=None, prior_nsigma=10,
-                                         faint_fraction=0.1, fast=False):
+                                         faint_fraction=0.1, fast=True):
         """
         Subtract the star from the data with a 3D spline model (spline times the continuum normalized stellar
         spectrum). The 3D spline basis (Spline3D) is read from the continuum normalization file
@@ -1861,8 +1861,8 @@ class JWST_IFUs(ABC):
             the faintest good pixels used to compute the noise floor (default 0.1).
         fast : bool
             Faster implementation of the 3D spline fit, same results up to the rounding errors (see
-            breads.jwst_tools.splines.fit_3dspline, keywords fast=True and solver="sparse"). Default False (original
-            implementation).
+            breads.jwst_tools.splines.fit_3dspline, keywords fast=True and solver="sparse"). Default True (user 2026-12-22); False: original
+            implementation.
 
         Returns
         -------

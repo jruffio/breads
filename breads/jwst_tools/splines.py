@@ -688,7 +688,7 @@ def radial_prior_3dspline(spline3d, x, y, wavelengths, data, noise, bad_pixels, 
 def fit_3dspline(dataobj, spline3d,
                  stellar_features=None,
                  threshold=10, reg_mean_map=None, reg_std_map=None,
-                 max_cores = 1, fast=False, solver="fitfm"):
+                 max_cores = 1, fast=True, solver="sparse"):
     """
     Fit a 3D spline (x, y, wavelength) to the point cloud of an IFU data object, stamp by stamp.
 
@@ -707,8 +707,8 @@ def fit_3dspline(dataobj, spline3d,
     max_cores : int
         Number of processes.
     fast : bool
-        False (default): original implementation. True: faster implementation, with the same results up to the
-        rounding errors:
+        True (default, user 2026-12-22): faster implementation, with the same results up to the rounding errors
+        (False: original implementation):
         - the pixels of each stamp are selected once in the parent process (_stamp_pixel_indices) instead of testing
           all the pixels of the data for every stamp;
         - Catmull-Rom basis: sparse design matrices (each sample depends on 64 of the parameters of its stamp), as for
@@ -718,10 +718,9 @@ def fit_3dspline(dataobj, spline3d,
         - no transparent huge pages for the numpy arrays of the stamps (see _set_numpy_madvise_hugepage).
         The cardinal basis has no local support, so its design matrices stay dense.
     solver : str
-        Least squares solver of each stamp. "fitfm" (default): breads.fit.fitfm. "sparse":
-        breads.fit.fit_linear_sparse, same maths (same parameters and errors up to the rounding errors), with less
+        Least squares solver of each stamp. "sparse" (default, user 2026-12-22): breads.fit.fit_linear_sparse, same maths (same parameters and errors up to the rounding errors), with less
         work on the matrices of the parameters (only the diagonal of their covariance, except for the B-spline bases,
-        and no condition number warning). Usually combined with fast=True.
+        and no condition number warning). "fitfm": breads.fit.fitfm (original). Usually combined with fast=True.
 
     If spline3d.flux_wv_power is not 0, the spline is fitted to data * (wavelengths / WV_REF)**flux_wv_power (noise
     scaled the same way; see breads.jwst_tools.spline3d): the parameters (and the priors reg_mean_map, reg_std_map)

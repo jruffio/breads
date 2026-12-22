@@ -2047,7 +2047,7 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
                       coords_filename=None,coords_filename_filter = None,numthreads=1,spline3d_suffix = "",
                       centroid_per_frame=True, overwrite=False,mask_charge_transfer_radius=None,ra_dec_point_sources=None,aper_rad =None,
                       subtract_comp = None,iterative_3dspline=True, prior3d=None, prior3d_kwargs=None,
-                      slice_distortion=None, fast_3dspline=False):
+                      slice_distortion=None, fast_3dspline=True):
     """
     Fit a 3D spline (x, y, wavelength) to a sequence of NIRSpec IFU cal files (continuum normalization, then star
     subtraction), e.g. to build a BreadsPSF (see breads.jwst_tools.breadspsf.create_BreadsPSF).
@@ -2081,7 +2081,7 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
         preprocessing products always hold uncorrected coordinates.
     fast_3dspline : bool
         Faster implementation of the 3D spline fits, same results up to the rounding errors (see
-        breads.jwst_tools.splines.fit_3dspline, keyword fast). Default False (original implementation).
+        breads.jwst_tools.splines.fit_3dspline, keyword fast). Default True (user 2026-12-22); False: original implementation.
     """
 
     if prior3d not in (None, "radial"):
@@ -2170,7 +2170,7 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
                             coords_filename=None,
                             coords_filename_filter=None, numthreads=1, spline3d_suffix="", overwrite=False,
                             mask_charge_transfer_radius=None, iterative_3dspline=True, prior3d=None,
-                            prior3d_kwargs=None, slice_distortion=None, fast_3dspline=False):
+                            prior3d_kwargs=None, slice_distortion=None, fast_3dspline=True):
     """
     Fit one 3D spline to the nrs1 and nrs2 cal files of a NIRSpec IFU sequence together (continuum normalization, then
     star subtraction), instead of one 3D spline per detector as in compute_3dsplines.
