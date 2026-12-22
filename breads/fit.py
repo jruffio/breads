@@ -538,6 +538,8 @@ def fit_linear_sparse(d, M, s, d_reg=None, s_reg=None, scale_noise=False, margin
         if fast_fit is None:
             return _fitfm_fallback()
         paras, chi2, rchi2, noise_scaling, MTM_no_reg, MTM, c_and_lower = fast_fit
+        # covariance A^-1 (G / sigma^2) A^-1 as in fitfm: the data part carries the noise scaling of the final fit
+        MTM_no_reg = MTM_no_reg / (noise_scaling ** 2 if scale_noise else 1.0)
         if scale_noise:
             s_all = np.concatenate([s * noise_scaling, s_reg_v])
             noise_scaling = 1
