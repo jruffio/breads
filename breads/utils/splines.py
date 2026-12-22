@@ -221,11 +221,14 @@ def get_catmull_rom_model(x_knots, x_samples):
         _x = x_samples[inbounds]
         edge_order = 2 if n_nodes >= 3 else 1
 
+        # One spline object for all the basis functions at once: its values at the nodes are the columns of the
+        # identity matrix, so column j is the basis function of node j. scipy computes and evaluates each column with
+        # the same floating point operations as a separate 1D spline, so the result is identical to the last bit to
+        # building one CubicHermiteSpline per node (the former loop), and several times faster.
+        # (Idea from breads_fast, D. Mawet, 2026-12.)
+        values = np.eye(n_nodes)
+        slopes = np.gradient(values, nodes, axis=0, edge_order=edge_order)
         M = np.zeros((np.size(x_samples), n_nodes))
-        for chunk in range(n_nodes):
-            values = np.zeros(n_nodes)
-            values[chunk] = 1
-            slopes = np.gradient(values, nodes, edge_order=edge_order)
-            M[inbounds[0], chunk] = CubicHermiteSpline(nodes, values, slopes)(_x)
+        M[inbounds[0], :] = CubicHermiteSpline(nodes, values, slopes, axis=0)(_x)
         M_list.append(M)
     return np.concatenate(M_list, axis=1)
