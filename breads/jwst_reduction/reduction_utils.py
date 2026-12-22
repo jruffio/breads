@@ -2047,7 +2047,7 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
                       coords_filename=None,coords_filename_filter = None,numthreads=1,spline3d_suffix = "",
                       centroid_per_frame=True, overwrite=False,mask_charge_transfer_radius=None,ra_dec_point_sources=None,aper_rad =None,
                       subtract_comp = None,iterative_3dspline=True, prior3d=None, prior3d_kwargs=None,
-                      slice_distortion=None):
+                      slice_distortion=None, fast_3dspline=False):
     """
     Fit a 3D spline (x, y, wavelength) to a sequence of NIRSpec IFU cal files (continuum normalization, then star
     subtraction), e.g. to build a BreadsPSF (see breads.jwst_tools.breadspsf.create_BreadsPSF).
@@ -2079,6 +2079,9 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
         A file name, or a dict {"nrs1": file, "nrs2": file}: that file. It is applied to each cal file right after
         run_preproc_list, before any centroid correction, mask or fit, as the recentering is: the cached
         preprocessing products always hold uncorrected coordinates.
+    fast_3dspline : bool
+        Faster implementation of the 3D spline fits, same results up to the rounding errors (see
+        breads.jwst_tools.splines.fit_3dspline, keyword fast). Default False (original implementation).
     """
 
     if prior3d not in (None, "radial"):
@@ -2140,7 +2143,7 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
     if _out is None:
         _out = combdataobj.compute_starspectrum_contnorm_3dspline(save_utils=True,max_cores=numthreads,
                                                                   spline3d=spline3d, prior3d=prior3d,
-                                                                  prior3d_kwargs=prior3d_kwargs)
+                                                                  prior3d_kwargs=prior3d_kwargs, fast=fast_3dspline)
     # new_wavelengths, combined_fluxes = _out[0],_out[1]
     new_wavelengths, combined_fluxes, combined_errors, spline_cont0, spline3d_paras,spline3d_paras_err,spline3d = _out
     # exit()
@@ -2154,7 +2157,8 @@ def compute_3dsplines(cal_files, utils_dir, targetname,combined_contnorm_spec_fi
     _out = combdataobj.compute_starsubtraction_3dspline(save_utils=True,max_cores=numthreads,iterative=iterative_3dspline,
                                                         threshold_badpix=10,only_identify_badpix=True,
                                                         prior3d=None if prior3d is None else "contnorm",
-                                                        prior_nsigma=prior_nsigma, faint_fraction=faint_fraction)
+                                                        prior_nsigma=prior_nsigma, faint_fraction=faint_fraction,
+                                                        fast=fast_3dspline)
     # plt.imshow(spline3d_paras[2,:,:],origin="lower")
     # plt.colorbar()
     # plt.show()
@@ -2166,7 +2170,7 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
                             coords_filename=None,
                             coords_filename_filter=None, numthreads=1, spline3d_suffix="", overwrite=False,
                             mask_charge_transfer_radius=None, iterative_3dspline=True, prior3d=None,
-                            prior3d_kwargs=None, slice_distortion=None):
+                            prior3d_kwargs=None, slice_distortion=None, fast_3dspline=False):
     """
     Fit one 3D spline to the nrs1 and nrs2 cal files of a NIRSpec IFU sequence together (continuum normalization, then
     star subtraction), instead of one 3D spline per detector as in compute_3dsplines.
@@ -2207,7 +2211,8 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
     coords_filename_filter : str or None
         End of the centroid correction file of each cal file (replaces ".fits" in the cal file name, in utils_dir),
         e.g. the files written by fit_joint_centroid_poly. None: no correction.
-    numthreads, spline3d_suffix, overwrite, mask_charge_transfer_radius, iterative_3dspline, prior3d, prior3d_kwargs :
+    numthreads, spline3d_suffix, overwrite, mask_charge_transfer_radius, iterative_3dspline, prior3d, prior3d_kwargs,
+    fast_3dspline :
         Same as compute_3dsplines.
     slice_distortion : None, True, str or dict
         Correction of the NIRSpec slice distortion (JWSTNirspec_cal.apply_slice_distortion). None (default): no
@@ -2277,7 +2282,7 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
     if _out is None:
         _out = combdataobj.compute_starspectrum_contnorm_3dspline(save_utils=True, max_cores=numthreads,
                                                                   spline3d=spline3d, prior3d=prior3d,
-                                                                  prior3d_kwargs=prior3d_kwargs)
+                                                                  prior3d_kwargs=prior3d_kwargs, fast=fast_3dspline)
 
     if prior3d_kwargs is None:
         prior3d_kwargs = {}
@@ -2286,7 +2291,8 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
     combdataobj.compute_starsubtraction_3dspline(save_utils=True, max_cores=numthreads, iterative=iterative_3dspline,
                                                  threshold_badpix=10, only_identify_badpix=True,
                                                  prior3d=None if prior3d is None else "contnorm",
-                                                 prior_nsigma=prior_nsigma, faint_fraction=faint_fraction)
+                                                 prior_nsigma=prior_nsigma, faint_fraction=faint_fraction,
+                                                 fast=fast_3dspline)
     return combdataobj
 
 

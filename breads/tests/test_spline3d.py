@@ -653,3 +653,138 @@ def test_extrapolate_3dspline_edge_paras_two_detectors():
     with pytest.raises(ValueError):  # errors of the other detector missing
         extrapolate_3dspline_edge_paras(wv1, corrupted1, errors1, None, [-1], other_wv_positions=wv2,
                                         other_paras=corrupted2)
+
+
+@pytest.mark.parametrize("basis", ["cardinal", "bspline", "catmull_rom"])
+@pytest.mark.parametrize("with_prior", [False, True])
+def test_fit_3dspline_fast_same_results(basis, with_prior):
+    """fit_3dspline(fast=True) (pixels of the stamps selected once, sparse Catmull-Rom design matrices, priors cut per
+    stamp) gives the same results as the original implementation, up to the rounding errors: same fitted parameters
+    (NaN pattern included), same model and same bad pixels, on a simulated PSF with bad pixels, a stellar spectrum and
+    edge stamps without data."""
+    dataobj = _FakeIFU(ny=120, nx=300)
+    rng = np.random.default_rng(3)
+    dataobj.noise = 0.5 + 0.1 * rng.random(dataobj.data.shape)
+    dataobj.data = dataobj.model + dataobj.noise * rng.normal(size=dataobj.data.shape)
+    dataobj.bad_pixels[rng.random(dataobj.data.shape) < 0.01] = np.nan
+    dataobj.data[rng.random(dataobj.data.shape) < 0.002] += 1e3  # outliers, flagged by the fit
+    stellar_features = (1 + 0.1 * np.sin(20 * dataobj.wavelengths)).astype(np.float32)
+    sp = Spline3D(np.linspace(4.0, 5.0, 4), np.arange(-0.6, 0.6001, 0.05), np.arange(-0.6, 0.6001, 0.05),
+                  basis=basis, stamp_size=(0.3, 0.3))
+    reg_mean, reg_std = None, None
+    if with_prior:
+        sx = dataobj.ifux * 4.5 / dataobj.wavelengths
+        sy = dataobj.ifuy * 4.5 / dataobj.wavelengths
+        reg_mean, reg_std, _ = radial_prior_3dspline(sp, sx, sy, dataobj.wavelengths, dataobj.data, dataobj.noise,
+                                                     dataobj.bad_pixels, annulus_width=0.05)
+    outs = []
+    for fast in [False, True]:
+        outs.append(fit_3dspline(dataobj, sp, stellar_features=stellar_features, threshold=10, max_cores=1,
+                                 reg_mean_map=reg_mean, reg_std_map=reg_std, fast=fast))
+    (model0, _, bp0, res0, paras0, err0, merr0), (model1, _, bp1, res1, paras1, err1, merr1) = outs
+    np.testing.assert_array_equal(np.isfinite(bp0), np.isfinite(bp1))
+    assert np.sum(~np.isfinite(bp0)) > np.sum(~np.isfinite(dataobj.bad_pixels))  # the outliers were flagged
+    np.testing.assert_array_equal(np.isfinite(paras0), np.isfinite(paras1))
+    np.testing.assert_array_equal(np.isfinite(model0), np.isfinite(model1))
+    good = np.isfinite(model0)
+    scale = np.nanmax(np.abs(model0))
+    np.testing.assert_allclose(model1[good], model0[good], rtol=0, atol=1e-5 * scale)
+    fitted = np.isfinite(paras0)
+    np.testing.assert_allclose(paras1[fitted], paras0[fitted], rtol=0, atol=1e-5 * np.nanmax(np.abs(paras0)))
+    np.testing.assert_allclose(err1[fitted], err0[fitted], rtol=1e-4)
+    np.testing.assert_allclose(merr1[fitted], merr0[fitted], rtol=1e-4)
+
+
+def test_prune_modes_sparse_matches_dense():
+    """Spline3D.prune_modes gives the same modes for a sparse model matrix as for the dense one (cardinal rules, used
+    by fit_3dspline(fast=True) for the Catmull-Rom basis)."""
+    from scipy import sparse
+    dataobj = _FakeIFU(ny=40, nx=200)
+    sx = (dataobj.ifux * 4.5 / dataobj.wavelengths).ravel()
+    sy = (dataobj.ifuy * 4.5 / dataobj.wavelengths).ravel()
+    w = dataobj.wavelengths.ravel()
+    for pruning in ["decorrelation", "historical"]:
+        sp = Spline3D(np.linspace(4.0, 5.0, 4), np.arange(-0.6, 0.6001, 0.05), np.arange(-0.6, 0.6001, 0.05),
+                      basis="catmull_rom", stamp_size=(0.3, 0.3), cardinal_pruning=pruning)
+        for stamp in sp.stamps():
+            ext = sp.stamp_extended_mask(stamp, sx, sy, w)
+            if np.sum(ext) < 3:
+                continue  # not fitted by fit_3dspline
+            M = sp.design_matrix(stamp, sx[ext], sy[ext], w[ext])
+            M_sparse = sp.design_matrix_sparse(stamp, sx[ext], sy[ext], w[ext])
+            np.testing.assert_array_equal(M_sparse.toarray(), M)
+            np.testing.assert_array_equal(sp.prune_modes(stamp, M_sparse, M_sparse), sp.prune_modes(stamp, M, M))
+            np.testing.assert_array_equal(sp.prune_modes(stamp, M_sparse, M_sparse, blocked=True),
+                                          sp.prune_modes(stamp, M, M))
+
+
+def test_fit_3dspline_fast_parallel():
+    """fit_3dspline(fast=True) with a pool of processes gives the same results as the original serial fit."""
+    dataobj = _FakeIFU(ny=60, nx=300)
+    sp = Spline3D(np.linspace(4.0, 5.0, 4), np.arange(-0.4, 0.4001, 0.05), np.arange(-0.4, 0.4001, 0.05),
+                  basis="catmull_rom", stamp_size=(0.3, 0.3))
+    model0, _, bp0, _, paras0, err0, _ = fit_3dspline(dataobj, sp, threshold=100, max_cores=1)
+    model1, _, bp1, _, paras1, err1, _ = fit_3dspline(dataobj, sp, threshold=100, max_cores=2, fast=True)
+    np.testing.assert_array_equal(np.isfinite(bp0), np.isfinite(bp1))
+    np.testing.assert_array_equal(np.isfinite(paras0), np.isfinite(paras1))
+    good = np.isfinite(model0)
+    np.testing.assert_allclose(model1[good], model0[good], rtol=0, atol=1e-5 * np.nanmax(np.abs(model0)))
+    fitted = np.isfinite(paras0)
+    np.testing.assert_allclose(paras1[fitted], paras0[fitted], rtol=0, atol=1e-5 * np.nanmax(np.abs(paras0)))
+    np.testing.assert_allclose(err1[fitted], err0[fitted], rtol=1e-4)
+
+
+@pytest.mark.parametrize("basis", ["cardinal", "bspline", "catmull_rom"])
+@pytest.mark.parametrize("fast", [False, True])
+def test_fit_3dspline_sparse_solver_same_results(basis, fast):
+    """fit_3dspline(solver="sparse") (breads.fit.fit_linear_sparse) gives the same parameters, errors and model errors
+    (SPLINE_PARAS0_MERR, from the full covariance for the B-spline bases) as the original fit with fitfm."""
+    dataobj = _FakeIFU(ny=120, nx=300)
+    rng = np.random.default_rng(4)
+    dataobj.noise = 0.5 + 0.1 * rng.random(dataobj.data.shape)
+    dataobj.data = dataobj.model + dataobj.noise * rng.normal(size=dataobj.data.shape)
+    sp = Spline3D(np.linspace(4.0, 5.0, 4), np.arange(-0.6, 0.6001, 0.05), np.arange(-0.6, 0.6001, 0.05),
+                  basis=basis, stamp_size=(0.3, 0.3))
+    sx = dataobj.ifux * 4.5 / dataobj.wavelengths
+    sy = dataobj.ifuy * 4.5 / dataobj.wavelengths
+    reg_mean, reg_std, _ = radial_prior_3dspline(sp, sx, sy, dataobj.wavelengths, dataobj.data, dataobj.noise,
+                                                 dataobj.bad_pixels, annulus_width=0.05)
+    model0, _, bp0, _, paras0, err0, merr0 = fit_3dspline(dataobj, sp, threshold=10, max_cores=1,
+                                                          reg_mean_map=reg_mean, reg_std_map=reg_std)
+    model1, _, bp1, _, paras1, err1, merr1 = fit_3dspline(dataobj, sp, threshold=10, max_cores=1,
+                                                          reg_mean_map=reg_mean, reg_std_map=reg_std, fast=fast,
+                                                          solver="sparse")
+    np.testing.assert_array_equal(np.isfinite(bp0), np.isfinite(bp1))
+    np.testing.assert_array_equal(np.isfinite(paras0), np.isfinite(paras1))
+    good = np.isfinite(model0)
+    np.testing.assert_allclose(model1[good], model0[good], rtol=0, atol=1e-5 * np.nanmax(np.abs(model0)))
+    fitted = np.isfinite(paras0)
+    np.testing.assert_allclose(paras1[fitted], paras0[fitted], rtol=0, atol=1e-5 * np.nanmax(np.abs(paras0)))
+    np.testing.assert_allclose(err1[fitted], err0[fitted], rtol=1e-4)
+    np.testing.assert_array_equal(np.isfinite(merr0), np.isfinite(merr1))
+    np.testing.assert_allclose(merr1[np.isfinite(merr0)], merr0[np.isfinite(merr0)], rtol=1e-3,
+                               atol=1e-6 * np.nanmax(np.abs(merr0)))
+
+
+def test_prune_modes_decorrelation_blocked():
+    """The blocked computation of the greedy decorrelation selection keeps the same modes as the original loop, on
+    random matrices with redundant columns (several block sizes, more and fewer columns than a block)."""
+    from breads.jwst_tools.spline3d import _greedy_decorrelation_blocked
+    rng = np.random.default_rng(0)
+    for n_cols, n_dup in [(10, 3), (150, 40), (300, 100)]:
+        A = rng.normal(size=(400, n_cols - n_dup))
+        # redundant columns: combinations of a few others plus a small or large independent part
+        B = A[:, rng.integers(0, A.shape[1], (n_dup, 3))].sum(axis=2) + rng.normal(size=(400, n_dup)) * \
+            rng.choice([0.0, 1e-3, 0.05, 0.3], n_dup)
+        M = np.concatenate([A, B], axis=1) * rng.uniform(0.1, 10, n_cols)
+        ref = Spline3D.prune_modes_decorrelation(M)
+        assert 0 < np.sum(ref) < n_cols
+        np.testing.assert_array_equal(Spline3D.prune_modes_decorrelation(M, blocked=True), ref)
+        gram = M.T @ M
+        norms = np.sqrt(np.diag(gram))
+        gram_n = gram / np.outer(norms, norms)
+        order = np.argsort(-norms, kind="stable")
+        for block in [1, 7, 64, 1000]:
+            kept = np.zeros(n_cols, dtype=bool)
+            kept[order[_greedy_decorrelation_blocked(gram_n[np.ix_(order, order)], 1e-2, block=block)]] = True
+            np.testing.assert_array_equal(~kept, ref)
