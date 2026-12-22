@@ -894,7 +894,6 @@ class JWST_IFUs(ABC):
         psf_X = hdulist['X'].data
         psf_Y = hdulist['Y'].data
         self.breads_header['WPSFAREA'] = breads_header['BPSFAREA']
-        self.breads_header['WBPSFWV0'] = breads_header['BPSFWV0']
 
         if "WAVE" in hdulist:
             wv_sampling = hdulist['WAVE'].data
@@ -907,7 +906,12 @@ class JWST_IFUs(ABC):
         hdulist.close()
         # Need to return a bunch of stuff here:
 
-        psf_wv0_id = np.argmin(np.abs(wv_sampling-self.breads_header['WBPSFWV0']))
+        # The forward models use one plane of the PSF and scale its coordinates by WBPSFWV0 / wavelength. As for STPSF
+        # (compute_quick_webbpsf_model), that plane is the one at the median wavelength of the data, not the file's
+        # BPSFWV0 (= WV_REF of the grating, e.g. 4.0 micron for G395H: the blue edge of NRS2; user, 2026-12-22).
+        # WBPSFWV0 is the wavelength of the plane used.
+        psf_wv0_id = np.argmin(np.abs(wv_sampling - np.nanmedian(self.wavelengths)))
+        self.breads_header['WBPSFWV0'] = wv_sampling[psf_wv0_id]
         self.webbpsf_im = epsfs[psf_wv0_id]
         self.webbpsf_X = psf_X
         self.webbpsf_Y = psf_Y
