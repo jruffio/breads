@@ -39,6 +39,12 @@ def combine_spectrum(wavelengths, fluxes, errors, bin_size):
     # Determine the number of bins
     num_bins = int((wavelengths[-1] - wavelengths[0]) / bin_size) + 1
 
+    # The wavelengths are sorted, so the pixels of each bin are consecutive: the first and last ones are found with
+    # np.searchsorted instead of a mask over the whole array (same pixels in the same order, so the result is identical
+    # to the last bit, and much faster for a whole detector). The comparisons are made in float64, as the former mask
+    # did (float32 wavelengths compared to the float64 bin edges). (Idea from breads_fast, D. Mawet, 2026-12.)
+    wavelengths_f64 = wavelengths.astype(np.float64)
+
     # Initialize arrays to store the combined flux values and errors
     combined_fluxes = np.zeros(num_bins)
     combined_errors = np.zeros(num_bins)
@@ -50,9 +56,11 @@ def combine_spectrum(wavelengths, fluxes, errors, bin_size):
         bin_start = wavelengths[0] + i * bin_size
         bin_end = bin_start + bin_size
 
-        # Find the flux values and errors that fall within the bin
-        bin_mask = np.logical_and(wavelengths >= bin_start, wavelengths < bin_end)
-        if np.sum(bin_mask.astype(int)) == 0:
+        # Find the flux values and errors that fall within the bin: bin_start <= wavelength < bin_end
+        first = np.searchsorted(wavelengths_f64, bin_start, side="left")
+        last = np.searchsorted(wavelengths_f64, bin_end, side="left")
+        bin_mask = slice(first, last)
+        if last <= first:
             # Store the combined flux and error in the appropriate arrays
             combined_fluxes[i] = np.nan
             combined_errors[i] = np.nan
