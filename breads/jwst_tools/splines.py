@@ -1568,11 +1568,11 @@ def _arraytonumpy(shared_array, shape=None, dtype=None):
 def residuals_vs_flux_curves(model, residual, noise, n_bins=30, min_pixels_per_bin=100, seed=0):
     """
     Statistics of a star subtraction against the model flux, for plot_3dspline_residuals_vs_flux: in log-spaced bins
-    of model flux (from 1 to the maximum, in the units of the data), the median and the 95th percentile of |residual|
-    and of a noise-only realization (one Gaussian draw per pixel with its noise: same statistics as |residual| if the
+    of model flux (from 1 to the maximum, in the units of the data), the 1 sigma and 2 sigma levels of |residual|
+    (its 68.27th and 95.45th percentiles, user 2026-12-19) and of a noise-only realization (one Gaussian draw per pixel with its noise: same statistics as |residual| if the
     residuals were noise only). Only finite pixels with a positive model and noise are used.
 
-    Returns a dict: "bin_centers", "res50", "res95", "noise50", "noise95" (arrays of n_bins, NaN for bins with fewer
+    Returns a dict: "bin_centers", "res1", "res2", "noise1", "noise2" (1 and 2 sigma; arrays of n_bins, NaN for bins with fewer
     than min_pixels_per_bin pixels), and "flux", "abs_residual", "noise_draw" (the pixels used, 1D).
     """
     model = np.asarray(model, dtype=float).ravel()
@@ -1585,14 +1585,15 @@ def residuals_vs_flux_curves(model, residual, noise, n_bins=30, min_pixels_per_b
     bin_edges = np.logspace(0, max(top, 0.1), n_bins + 1)
     curves = {"bin_centers": np.sqrt(bin_edges[:-1] * bin_edges[1:]), "flux": flux, "abs_residual": abs_residual,
               "noise_draw": noise_draw}
-    for key in ["res50", "res95", "noise50", "noise95"]:
+    for key in ["res1", "res2", "noise1", "noise2"]:
         curves[key] = np.full(n_bins, np.nan)
     bin_index = np.digitize(flux, bin_edges) - 1
     for k in range(n_bins):
         in_bin = bin_index == k
         if np.sum(in_bin) >= min_pixels_per_bin:
-            curves["res50"][k], curves["res95"][k] = np.percentile(abs_residual[in_bin], [50, 95])
-            curves["noise50"][k], curves["noise95"][k] = np.percentile(noise_draw[in_bin], [50, 95])
+            # 68.27th and 95.45th percentiles of |x|: 1 sigma and 2 sigma for a Gaussian x
+            curves["res1"][k], curves["res2"][k] = np.percentile(abs_residual[in_bin], [68.27, 95.45])
+            curves["noise1"][k], curves["noise2"][k] = np.percentile(noise_draw[in_bin], [68.27, 95.45])
     return curves
 
 
@@ -1601,8 +1602,8 @@ def plot_3dspline_residuals_vs_flux(model, residual, noise, out_filename, title=
     """
     Preview of a 3D spline star subtraction (user 2026-12-18): |residual| of every good pixel against the model flux,
     log-log, compared with the noise. Blue: |residual|; orange: noise only (one Gaussian draw per pixel with its noise,
-    so that both have the same statistics); per log-spaced flux bin, the median (solid) and the 95th percentile (dashed)
-    of each (residuals_vs_flux_curves). Grey lines: |residual| = 100%, 10%, 1%, 0.1% of the flux. Where the blue curves
+    so that both have the same statistics); per log-spaced flux bin, the 1 sigma (solid) and 2 sigma (dashed) levels
+    of each, i.e. the 68.27th and 95.45th percentiles (residuals_vs_flux_curves). Grey lines: |residual| = 100%, 10%, 1%, 0.1% of the flux. Where the blue curves
     sit above the orange ones, the residuals are larger than the noise; the grey lines read off the systematic error as
     a fraction of the flux. x from 1 (data units); n_scatter random pixels are drawn as points.
 
@@ -1620,10 +1621,10 @@ def plot_3dspline_residuals_vs_flux(model, residual, noise, out_filename, title=
     ax.scatter(flux[shown], curves["abs_residual"][shown], s=1, alpha=0.1, color="tab:blue", rasterized=True)
     ax.scatter(flux[shown], curves["noise_draw"][shown], s=1, alpha=0.1, color="tab:orange", rasterized=True)
     centers = curves["bin_centers"]
-    ax.plot(centers, curves["res50"], "o-", color="darkblue", ms=4, label="|residual|: median per bin")
-    ax.plot(centers, curves["res95"], "s--", color="darkblue", ms=4, label="|residual|: 95th percentile per bin")
-    ax.plot(centers, curves["noise50"], "o-", color="darkorange", ms=4, label="noise only: median per bin")
-    ax.plot(centers, curves["noise95"], "s--", color="darkorange", ms=4, label="noise only: 95th percentile per bin")
+    ax.plot(centers, curves["res1"], "o-", color="darkblue", ms=4, label="|residual|: 1 sigma (68.3th percentile)")
+    ax.plot(centers, curves["res2"], "s--", color="darkblue", ms=4, label="|residual|: 2 sigma (95.4th percentile)")
+    ax.plot(centers, curves["noise1"], "o-", color="darkorange", ms=4, label="noise only: 1 sigma (68.3th percentile)")
+    ax.plot(centers, curves["noise2"], "s--", color="darkorange", ms=4, label="noise only: 2 sigma (95.4th percentile)")
     top = np.log10(np.max(flux))
     x_line = np.logspace(0, top + 0.3, 50)
     for fraction, style in [(1.0, "-"), (0.1, "--"), (0.01, "-."), (0.001, ":")]:

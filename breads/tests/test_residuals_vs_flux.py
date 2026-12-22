@@ -23,17 +23,17 @@ def make_pixels(systematic_fraction=0.0, n=200000, seed=1):
 def test_noise_only_matches():
     model, residual, noise = make_pixels()
     curves = residuals_vs_flux_curves(model, residual, noise, n_bins=10)
-    ok = np.isfinite(curves["res50"])
-    assert np.all(np.abs(curves["res50"][ok] / curves["noise50"][ok] - 1) < 0.1)
-    assert np.all(np.abs(curves["res95"][ok] / curves["noise95"][ok] - 1) < 0.1)
+    ok = np.isfinite(curves["res1"])
+    assert np.all(np.abs(curves["res1"][ok] / curves["noise1"][ok] - 1) < 0.1)
+    assert np.all(np.abs(curves["res2"][ok] / curves["noise2"][ok] - 1) < 0.1)
 
 
 def test_systematic_shows_at_high_flux():
     model, residual, noise = make_pixels(systematic_fraction=0.01)
     curves = residuals_vs_flux_curves(model, residual, noise, n_bins=10)
     # at ~1e4 the noise is ~1% of the flux, like the systematic: residuals ~sqrt(2) above the noise; at ~1, noise only
-    assert curves["res50"][-1] / curves["noise50"][-1] > 1.3
-    assert abs(curves["res50"][0] / curves["noise50"][0] - 1) < 0.1
+    assert curves["res1"][-1] / curves["noise1"][-1] > 1.3
+    assert abs(curves["res1"][0] / curves["noise1"][0] - 1) < 0.1
 
 
 def test_bad_pixels_ignored_and_figure(tmp_path):
