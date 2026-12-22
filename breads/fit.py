@@ -8,7 +8,7 @@ from scipy.special import loggamma
 from scipy.linalg import cho_factor, cho_solve, get_lapack_funcs
 from scipy import sparse
 
-__all__ =  ('fitfm', 'fit_linear_sparse', 'log_prob', 'combined_log_prob', 'nlog_prob')
+__all__ =  ('fitfm', 'fit_arrow', 'fit_linear_sparse', 'log_prob', 'combined_log_prob', 'nlog_prob')
 
 
 def fitfm(nonlin_paras, dataobj, fm_func, fm_paras, bounds=None, scale_noise=True, marginalize_noise_scaling=False,
@@ -48,6 +48,11 @@ def fitfm(nonlin_paras, dataobj, fm_func, fm_paras, bounds=None, scale_noise=Tru
             always use lsq_linear. The model matrix returned by fm_func can be a scipy sparse matrix (e.g. the 3D
             B-spline design matrices): it is then kept sparse in the fast path, and converted to a dense array if
             lsq_linear has to be used.
+            Block solver: if the forward model returns extra_outputs["column_blocks"] (see fit_arrow), the fit has no
+            finite bounds, marginalize_noise_scaling and return_covariance are False, the normal equations are solved
+            by blocks with fit_arrow (same formulas, much faster for many small blocks). When fit_arrow cannot
+            reproduce this function safely (a block not positive definite, marginal conditioning, unexpected
+            structure, any error), the point is fitted by the code below as before. get_fit_arrow_stats() counts both.
 
     Returns
     -------
@@ -88,6 +93,22 @@ def fitfm(nonlin_paras, dataobj, fm_func, fm_paras, bounds=None, scale_noise=Tru
     if N_data == 0:
         # Nothing can be fitted
         return _invalid_outputs(N_linpara, return_covariance)
+
+    # Block solver (fit_arrow) when the forward model describes the block structure of its linear parameters
+    if (len(fm_out) == 4 and "column_blocks" in extra_outputs and fast_unbounded_solve and not return_covariance
+            and not marginalize_noise_scaling and (bounds is None or _bounds_are_infinite(bounds))):
+        d_reg_arrow, s_reg_arrow = extra_outputs.get("regularization", (None, None))
+        try:
+            out = fit_arrow(d_no_reg, M_no_reg, s_no_reg, extra_outputs["column_blocks"], d_reg=d_reg_arrow,
+                            s_reg=s_reg_arrow, scale_noise=scale_noise)
+            _FIT_ARROW_STATS["arrow"] += 1
+            return out
+        except ArrowFallback as e:
+            reason = str(e)
+        except Exception as e:  # any unexpected error: the point is fitted below, as before
+            reason = f"error {type(e).__name__}: {e}"
+        _FIT_ARROW_STATS["fallback"] += 1
+        _FIT_ARROW_STATS["reasons"][reason] = _FIT_ARROW_STATS["reasons"].get(reason, 0) + 1
 
     # Initializing the boundaries for least-square fit
     if bounds is None:
@@ -557,6 +578,399 @@ def fit_linear_sparse(d, M, s, d_reg=None, s_reg=None, scale_noise=False, margin
         linparas_cov[np.ix_(validpara[0], validpara[0])] = covphi / np.outer(_para_scale, _para_scale)
         return log_prob, rchi2, linparas, linparas_err, linparas_cov
     return log_prob, rchi2, linparas, linparas_err
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Block ("arrow") solver of the normal equations of fitfm (2026-12-22)
+#
+# Idea and maths from breads_fast (fit.py and NOTE_method.md), written with Claude Code for Dimitri Mawet (BSD-3).
+#
+# For forward models such as hc_atmgrid_splinefm_jwst_ifu_cal, each linear parameter except the planet flux (the
+# "shared" columns) belongs to one detector row (a "block"): its column of M is zero on the pixels of all the other
+# rows. After the whitening and the column rescaling of fitfm, the normal matrix is then an "arrow":
+#
+#     A = [[A_ss, H^T], [H, blockdiag(A_1, ..., A_K)]],   A = omega G + Lambda,  G = M^T M,  Lambda = diag(1/s_reg^2)
+#
+# (omega: weight of the data, 1 or 1/noise_scaling^2 in the second fit with priors). The solution, the log-determinant,
+# the diagonal of the covariance and the 1-norm condition number follow from one small Cholesky factorization per block
+# and the Schur complement of the shared columns, S = A_ss - sum_k H_k^T A_k^-1 H_k (a scalar for one planet column):
+#     Z_k = A_k^-1 H_k, Y_k = A_k^-1 b_k, x_s = S^-1 (b_s - sum_k H_k^T Y_k), x_k = Y_k - Z_k x_s,
+#     log|A| = sum_k log|A_k| + log|S|,
+#     A^-1 = [[S^-1, -S^-1 Z^T], [-Z S^-1, blockdiag(A_k^-1) + Z S^-1 Z^T]].
+# Everything else is fitfm, step by step (same rescaling, same two passes for the noise scaling with priors, same
+# chi2, same log-probability, same covariance A^-1 G A^-1 with priors, sigma^2 A^-1 without).
+
+class ArrowFallback(Exception):
+    """fit_arrow cannot reproduce fitfm safely for this point; fitfm then uses its usual path."""
+
+
+# Thresholds (breads_fast, NOTE_method.md section 6):
+_ARROW_RCOND_FIT = 1e-9  # 1-norm reciprocal condition number of A (fitfm leaves its Cholesky path below 1e-10)
+_ARROW_RCOND_GRAM = 1e-7  # G normalized by its diagonal (log|G|, used with priors, is rounding noise below that)
+
+_FIT_ARROW_STATS = {"arrow": 0, "fallback": 0, "reasons": {}}
+
+
+def get_fit_arrow_stats(reset=False):
+    """Numbers of fitfm calls (in this process) solved by fit_arrow and left to the usual path of fitfm, with the
+    reasons. reset=True sets the counts back to zero (after returning them)."""
+    stats = {"arrow": _FIT_ARROW_STATS["arrow"], "fallback": _FIT_ARROW_STATS["fallback"],
+             "reasons": dict(_FIT_ARROW_STATS["reasons"])}
+    if reset:
+        _FIT_ARROW_STATS["arrow"], _FIT_ARROW_STATS["fallback"] = 0, 0
+        _FIT_ARROW_STATS["reasons"].clear()
+    return stats
+
+
+def fit_arrow(d, M, s, column_blocks, d_reg=None, s_reg=None, scale_noise=True):
+    """
+    Unbounded fit of fitfm (fast_unbounded_solve path, without marginalize_noise_scaling) for a model matrix whose
+    columns are organized in independent blocks plus a few shared columns, solved block by block.
+
+    The output is that of fitfm up to the rounding errors. If that cannot be guaranteed, ArrowFallback is raised (and
+    fitfm uses its usual path): a block or the Schur complement not positive definite, the normal matrix badly
+    conditioned (1-norm reciprocal condition number below 1e-9; fitfm itself leaves its Cholesky path below 1e-10), with
+    priors the matrix of the data (without priors) badly conditioned (below 1e-7 once normalized by its diagonal: its
+    log-determinant, in log_prob, would then be rounding noise, in fitfm too), non-finite values, invalid priors, no
+    shared column, or columns of different blocks sharing pixels.
+
+    Parameters
+    ----------
+    d, s : 1d arrays (N_data)
+        Data and noise, without NaNs (as returned by the forward model).
+    M : scipy sparse matrix or 2d array (N_data x N_linpara)
+        Model matrix.
+    column_blocks : 1d integer array (N_linpara)
+        Block of each column: a negative value for the shared columns (e.g. the planet flux, non-zero on all the
+        pixels), k >= 0 for the columns of block k (e.g. the spline and KL parameters of the k-th detector row). The
+        columns of different blocks must be non-zero on different pixels (checked).
+    d_reg, s_reg : 1d arrays (N_linpara) or None
+        Priors, as the "regularization" output of a forward model in fitfm (NaN: no prior).
+    scale_noise : bool
+        As in fitfm.
+
+    Returns
+    -------
+    log_prob, rchi2, linparas, linparas_err
+        As fitfm.
+    """
+    N_linpara = M.shape[1]
+    N_data = np.size(d)
+    if N_data == 0:
+        return _invalid_outputs(N_linpara)
+    column_blocks = np.asarray(column_blocks)
+    if column_blocks.shape != (N_linpara,):
+        raise ArrowFallback("column_blocks does not match the model matrix")
+
+    # 1. Same column selection, whitening and rescaling as fitfm (same operations, so the same matrix)
+    is_sparse = sparse.issparse(M)
+    if is_sparse:
+        M = sparse.csr_matrix(M)
+        abs_col_sums = np.asarray(abs(M).T @ (1 / s)).ravel()
+    else:
+        abs_col_sums = _abs_normalized_column_sums(M, s)
+    validpara = np.where(~np.isclose(abs_col_sums, 0, atol=1e-10))
+    M = M[:, validpara[0]]
+    d_w = d / s
+    if is_sparse:
+        M = sparse.csr_matrix(M, dtype=np.result_type(M.dtype, s.dtype))
+        M.data /= np.repeat(s, np.diff(M.indptr))
+    else:
+        M = M / s[:, None]
+
+    is_regularized = False
+    if d_reg is not None and s_reg is not None:
+        is_regularized = not (np.sum(~np.isnan(d_reg)) == 0 or np.sum(~np.isnan(s_reg)) == 0)
+
+    if is_sparse:
+        para_scale2 = np.asarray(M.multiply(M).sum(axis=0)).ravel()
+    else:
+        para_scale2 = np.nansum(M ** 2, axis=0)
+    if is_regularized:
+        s_reg_valid = np.asarray(s_reg, dtype=float)[validpara]
+        has_prior = np.isfinite(s_reg_valid) & (s_reg_valid != 0)
+        para_scale2[has_prior] += 1.0 / s_reg_valid[has_prior] ** 2
+    para_scale = np.sqrt(para_scale2)
+    para_scale[~(np.isfinite(para_scale) & (para_scale > 0))] = 1.0
+    if is_sparse:
+        M.data /= para_scale[M.indices]
+    else:
+        M = M / para_scale[None, :]
+        M = sparse.csr_matrix(M)
+    logdet_para_scale = 2 * np.sum(np.log(para_scale))
+    N_fit_paras = M.shape[1]
+    if not (np.all(np.isfinite(M.data)) and np.all(np.isfinite(d_w))):
+        raise ArrowFallback("non-finite values")
+
+    # priors of the rescaled parameters (fitfm: s_reg, d_reg multiplied by the scales, priors where s_reg is finite)
+    prior_ids = np.zeros(0, dtype=int)
+    d_prior = s_prior = np.zeros(0)
+    if is_regularized:
+        s_reg_v = np.asarray(s_reg, dtype=float)[validpara] * para_scale
+        d_reg_v = np.asarray(d_reg, dtype=float)[validpara] * para_scale
+        prior_ids = np.where(np.isfinite(s_reg_v))[0]
+        s_prior, d_prior = s_reg_v[prior_ids], d_reg_v[prior_ids]
+        if not (np.all(s_prior > 0) and np.all(np.isfinite(d_prior))):
+            raise ArrowFallback("invalid priors")
+        logdet_reg_scale = 2 * np.sum(np.log(para_scale[prior_ids]))
+    prior_weight = np.zeros(N_fit_paras)  # 1/s_prior^2 on the diagonal of A
+    prior_rhs = np.zeros(N_fit_paras)  # d_prior/s_prior^2 in the right-hand side
+    prior_weight[prior_ids] = 1 / s_prior ** 2
+    prior_rhs[prior_ids] = d_prior / s_prior ** 2
+
+    # 2. Blocks: dense whitened and rescaled columns of each block on its pixels, and the shared columns
+    system = _arrow_blocks(M, column_blocks[validpara[0]], d_w)
+
+    # 3. First fit (data weight 1) and reduced chi2 on the data rows
+    sol = _arrow_solve(system, 1.0, prior_weight, prior_rhs)
+    residuals = _arrow_residuals(system, d_w, sol)
+    chi2 = np.nansum(residuals ** 2)
+    rchi2 = chi2 / N_data
+    noise_scaling = np.sqrt(rchi2)
+    if not (np.isfinite(noise_scaling) and noise_scaling > 0):
+        raise ArrowFallback("noise scaling not positive")
+
+    if not is_regularized:
+        if not scale_noise:
+            noise_scaling = 1.0
+        logdet_Sigma = np.sum(2 * np.log(s))
+        var_s, var_blocks = _arrow_variances(system, sol, with_priors=False)
+        var_s = noise_scaling ** 2 * var_s
+        var_blocks = [noise_scaling ** 2 * v for v in var_blocks]
+        logdet_icovphi0 = sol["logdet"] + logdet_para_scale
+    else:
+        if scale_noise:
+            # second fit with the data rows divided by the noise scaling, chi2 on the data and prior rows
+            sol = _arrow_solve(system, 1 / noise_scaling ** 2, prior_weight, prior_rhs)
+            res_data = _arrow_residuals(system, d_w, sol) / noise_scaling
+            paras_prior = _arrow_paras(system, sol, N_fit_paras)[prior_ids]
+            chi2 = np.nansum(res_data ** 2) + np.nansum(((d_prior - paras_prior) / s_prior) ** 2)
+            s_all = np.concatenate([s * noise_scaling, s_prior])
+            noise_scaling = 1
+        else:
+            s_all = np.concatenate([s, s_prior])
+        logdet_Sigma = np.sum(2 * np.log(s_all)) - logdet_reg_scale
+        # covariance A^-1 G A^-1, as fitfm (G: Gram matrix of the data, without priors and without the noise scaling)
+        var_s, var_blocks = _arrow_variances(system, sol, with_priors=True)
+        logdet_icovphi0 = 2 * sol["logdet"] - _arrow_logdet_gram(system) + logdet_para_scale
+
+    log_prob = ((N_fit_paras - N_data) / 2) * np.log(2 * np.pi) - 0.5 * logdet_Sigma - 0.5 * logdet_icovphi0 \
+               - ((N_data - N_fit_paras) / 2) * np.log(noise_scaling ** 2) - 0.5 * chi2 / noise_scaling ** 2
+
+    paras = _arrow_paras(system, sol, N_fit_paras)
+    diagcovphi = np.zeros(N_fit_paras)
+    diagcovphi[system["shared"]] = var_s
+    for block, v in zip(system["blocks"], var_blocks):
+        diagcovphi[block["cols"]] = v
+    diagcovphi[np.where(diagcovphi < 0.0)] = np.nan
+    paras_err = np.sqrt(diagcovphi)
+    if not np.isfinite(log_prob):
+        raise ArrowFallback("log_prob not finite")
+
+    linparas = np.full(N_linpara, np.nan)
+    linparas_err = np.full(N_linpara, np.nan)
+    linparas[validpara] = paras / para_scale
+    linparas_err[validpara] = paras_err / para_scale
+    return log_prob, rchi2, linparas, linparas_err
+
+
+def _arrow_blocks(M, column_blocks, d_w):
+    """Split the whitened and rescaled CSR matrix M into its shared columns (dense, all the pixels) and its blocks
+    (dense, on the pixels of the block), after checking that no pixel belongs to two blocks."""
+    N_data, N_cols = M.shape
+    shared = np.flatnonzero(column_blocks < 0)
+    if shared.size == 0:
+        raise ArrowFallback("no shared column")
+    block_cols_all = np.flatnonzero(column_blocks >= 0)
+
+    # block of each pixel, from the non-zero entries of the block columns
+    entry_rows = np.repeat(np.arange(N_data), np.diff(M.indptr))
+    entry_blocks = column_blocks[M.indices]
+    in_block = (entry_blocks >= 0) & (M.data != 0)
+    pixel_block = np.full(N_data, -1, dtype=np.int64)
+    pixel_block[entry_rows[in_block]] = entry_blocks[in_block]
+    if not np.array_equal(pixel_block[entry_rows[in_block]], entry_blocks[in_block]):
+        raise ArrowFallback("not an arrow: a pixel is in two blocks")
+
+    P = M[:, shared].toarray()
+    pp_check = np.sum(np.abs(P), axis=0)
+    if not np.all(pp_check > 0):
+        raise ArrowFallback("shared column without data")
+
+    # dense blocks by scattering the entries
+    block_ids = np.unique(column_blocks[block_cols_all])
+    blocks = []
+    order = np.argsort(pixel_block, kind="stable")
+    sorted_blocks = pixel_block[order]
+    col_local = np.zeros(N_cols, dtype=np.int64)
+    row_local = np.zeros(N_data, dtype=np.int64)
+    sizes_q, sizes_n, pix_list, col_list = [], [], [], []
+    for b in block_ids:
+        cols = np.flatnonzero(column_blocks == b)
+        lo, hi = np.searchsorted(sorted_blocks, [b, b + 1])
+        pixels = np.sort(order[lo:hi])
+        col_local[cols] = np.arange(cols.size)
+        row_local[pixels] = np.arange(pixels.size)
+        pix_list.append(pixels)
+        col_list.append(cols)
+        sizes_q.append(cols.size)
+        sizes_n.append(pixels.size)
+    offsets = np.concatenate([[0], np.cumsum(np.array(sizes_q) * np.array(sizes_n))]).astype(np.int64)
+    buffer = np.zeros(offsets[-1])
+    block_index = np.full(N_cols, -1, dtype=np.int64)  # position of the block of each column in block_ids
+    block_index[block_cols_all] = np.searchsorted(block_ids, column_blocks[block_cols_all])
+    is_block_entry = in_block  # non-zero entries of the block columns (explicit zeros contribute nothing)
+    e_block = block_index[M.indices[is_block_entry]]
+    e_row = entry_rows[is_block_entry]
+    e_col = M.indices[is_block_entry]
+    q = np.array(sizes_q, dtype=np.int64)
+    flat = offsets[e_block] + row_local[e_row] * q[e_block] + col_local[e_col]
+    buffer[flat] = M.data[is_block_entry]
+    for i, b in enumerate(block_ids):
+        V = buffer[offsets[i]:offsets[i + 1]].reshape(sizes_n[i], sizes_q[i])
+        if V.shape[0] == 0:
+            raise ArrowFallback("block without data")
+        P_k = P[pix_list[i]]
+        G = np.dot(V.T, V)
+        blocks.append({"pixels": pix_list[i], "cols": col_list[i], "V": V, "G": 0.5 * (G + G.T),
+                       "Vd": np.dot(V.T, d_w[pix_list[i]]), "H": np.dot(V.T, P_k)})
+    PP = np.dot(P.T, P)
+    return {"shared": shared, "P": P, "PP": 0.5 * (PP + PP.T), "Pd": np.dot(P.T, d_w), "blocks": blocks}
+
+
+def _arrow_cholesky(A, what):
+    """Lower Cholesky factor (cho_factor), or ArrowFallback if A is not positive definite."""
+    try:
+        c_and_lower = cho_factor(A, lower=True)
+    except (np.linalg.LinAlgError, ValueError):
+        raise ArrowFallback(f"{what} not positive definite")
+    if not np.all(np.diag(c_and_lower[0]) > 0):
+        raise ArrowFallback(f"{what} not positive definite")
+    return c_and_lower
+
+
+def _arrow_solve(system, omega, prior_weight, prior_rhs):
+    """Solve (omega G + Lambda) x = omega M^T d + Lambda d_prior by blocks; also returns what the covariance, the
+    log-determinant and the condition number need. ArrowFallback if not positive definite or badly conditioned."""
+    shared = system["shared"]
+    A_ss = omega * system["PP"]
+    A_ss[np.diag_indices_from(A_ss)] += prior_weight[shared]
+    b_s = omega * system["Pd"] + prior_rhs[shared]
+    S = A_ss.copy()
+    rhs_s = b_s.copy()
+    logdet = 0.0
+    per_block = []
+    for block in system["blocks"]:
+        cols = block["cols"]
+        A_k = omega * block["G"]
+        A_k[np.diag_indices_from(A_k)] += prior_weight[cols]
+        b_k = omega * block["Vd"] + prior_rhs[cols]
+        H_k = omega * block["H"]
+        c_and_lower = _arrow_cholesky(A_k, "block")
+        logdet += 2 * np.sum(np.log(np.diag(c_and_lower[0])))
+        Y_k = cho_solve(c_and_lower, b_k)
+        Z_k = cho_solve(c_and_lower, H_k)
+        A_inv_k = _cholesky_inverse(c_and_lower)
+        S -= np.dot(H_k.T, Z_k)
+        rhs_s -= np.dot(H_k.T, Y_k)
+        per_block.append({"A": A_k, "A_inv": A_inv_k, "H": H_k, "Y": Y_k, "Z": Z_k})
+    S = 0.5 * (S + S.T)
+    c_and_lower_S = _arrow_cholesky(S, "Schur complement")
+    logdet += 2 * np.sum(np.log(np.diag(c_and_lower_S[0])))
+    x_s = cho_solve(c_and_lower_S, rhs_s)
+    S_inv = _cholesky_inverse(c_and_lower_S)
+    for pb in per_block:
+        pb["x"] = pb["Y"] - np.dot(pb["Z"], x_s)
+        pb["W"] = np.dot(pb["Z"], S_inv)  # Z_k S^-1
+    if not (np.all(np.isfinite(x_s)) and all(np.all(np.isfinite(pb["x"])) for pb in per_block)):
+        raise ArrowFallback("solution not finite")
+
+    # 1-norm reciprocal condition number of A, from its blocks and those of A^-1 (exact for one shared column, a lower
+    # bound otherwise). Columns of A: (A_ss, H) and (H_k^T, A_k); of A^-1: (S^-1, -Z S^-1) and
+    # (-S^-1 Z_k^T, A_k^-1 + Z_k S^-1 Z_k^T, -Z_j S^-1 Z_k^T for the other blocks j).
+    abs_Z_colsum_total = np.zeros(shared.size)
+    for pb in per_block:
+        abs_Z_colsum_total += np.sum(np.abs(pb["Z"]), axis=0)
+    norm_A = np.max(np.sum(np.abs(A_ss), axis=0) + sum(np.sum(np.abs(pb["H"]), axis=0) for pb in per_block))
+    norm_A_inv = np.max(np.sum(np.abs(S_inv), axis=0) + sum(np.sum(np.abs(pb["W"]), axis=0) for pb in per_block))
+    for pb in per_block:
+        norm_A = max(norm_A, np.max(np.sum(np.abs(pb["A"]), axis=0) + np.sum(np.abs(pb["H"]), axis=1)))
+        abs_W_T = np.abs(pb["W"]).T  # |S^-1 Z_k^T|
+        same_block = np.sum(np.abs(pb["A_inv"] + np.dot(pb["W"], pb["Z"].T)), axis=0)
+        other_blocks = np.dot(abs_Z_colsum_total - np.sum(np.abs(pb["Z"]), axis=0), abs_W_T)
+        norm_A_inv = max(norm_A_inv, np.max(np.sum(abs_W_T, axis=0) + same_block + other_blocks))
+    rcond = 1.0 / (norm_A * norm_A_inv)
+    if not rcond > _ARROW_RCOND_FIT:
+        raise ArrowFallback("normal matrix badly conditioned")
+    return {"x_s": x_s, "S_inv": S_inv, "per_block": per_block, "logdet": logdet}
+
+
+def _arrow_paras(system, sol, N_fit_paras):
+    """Rescaled parameters in the column order of the (filtered) model matrix."""
+    paras = np.zeros(N_fit_paras)
+    paras[system["shared"]] = sol["x_s"]
+    for block, pb in zip(system["blocks"], sol["per_block"]):
+        paras[block["cols"]] = pb["x"]
+    return paras
+
+
+def _arrow_residuals(system, d_w, sol):
+    """Whitened residuals d - M x."""
+    residuals = d_w - np.dot(system["P"], sol["x_s"])
+    for block, pb in zip(system["blocks"], sol["per_block"]):
+        residuals[block["pixels"]] -= np.dot(block["V"], pb["x"])
+    return residuals
+
+
+def _arrow_variances(system, sol, with_priors):
+    """Diagonal of the covariance of the rescaled parameters: A^-1 (without priors; the caller multiplies by the
+    squared noise scaling), or A^-1 G A^-1 (with priors, as fitfm). With Q = P - sum_k V_k Z_k (the part of the shared
+    columns that the blocks cannot reproduce) and W_k = Z_k S^-1, the columns of X A^-1 (X = [P, V]) are Q S^-1 for the
+    shared parameters and V_k A_k^-1 - Q W_k^T for block k, whose squared norms are the diagonal of A^-1 G A^-1."""
+    S_inv = sol["S_inv"]
+    if not with_priors:
+        var_s = np.diag(S_inv).copy()
+        var_blocks = [np.diag(pb["A_inv"]) + np.sum(pb["W"] * pb["Z"], axis=1) for pb in sol["per_block"]]
+        return var_s, var_blocks
+    Q = system["P"].copy()
+    for block, pb in zip(system["blocks"], sol["per_block"]):
+        Q[block["pixels"]] -= np.dot(block["V"], pb["Z"])
+    QQ = np.dot(Q.T, Q)
+    var_s = np.sum(np.dot(S_inv, QQ) * S_inv, axis=1)  # diag(S^-1 QQ S^-1), S^-1 symmetric
+    var_blocks = []
+    for block, pb in zip(system["blocks"], sol["per_block"]):
+        A_inv = pb["A_inv"]
+        term1 = np.sum(np.dot(A_inv, block["G"]) * A_inv, axis=1)  # diag(A_k^-1 G_k A_k^-1)
+        cross = np.dot(A_inv, np.dot(block["V"].T, Q[block["pixels"]]))  # A_k^-1 V_k^T Q
+        term2 = np.sum(cross * pb["W"], axis=1)
+        term3 = np.sum(np.dot(pb["W"], QQ) * pb["W"], axis=1)
+        var_blocks.append(term1 - 2 * term2 + term3)
+    return var_s, var_blocks
+
+
+def _arrow_logdet_gram(system):
+    """log|G| of the Gram matrix of the data (no priors, no noise scaling), by blocks, each block normalized by its
+    diagonal as in fitfm. ArrowFallback if G is badly conditioned (log|G| would be dominated by rounding errors)."""
+    logdet = 0.0
+    projected = np.zeros_like(system["PP"])
+    for block in system["blocks"]:
+        diag = np.sqrt(np.diag(block["G"]))
+        G_normalized = block["G"] / np.outer(diag, diag)
+        c_and_lower = _arrow_cholesky(G_normalized, "matrix of the data without priors")
+        pocon, = get_lapack_funcs(("pocon",), (c_and_lower[0],))
+        rcond, info = pocon(c_and_lower[0], np.linalg.norm(G_normalized, 1), uplo="L")
+        if info != 0 or not rcond > _ARROW_RCOND_GRAM:
+            raise ArrowFallback("matrix of the data without priors badly conditioned")
+        logdet += 2 * np.sum(np.log(np.diag(c_and_lower[0]))) + 2 * np.sum(np.log(diag))
+        H_normalized = block["H"] / diag[:, None]
+        projected += np.dot(H_normalized.T, cho_solve(c_and_lower, H_normalized))
+    diag_P = np.sqrt(np.diag(system["PP"]))
+    S_G = (system["PP"] - projected) / np.outer(diag_P, diag_P)
+    S_G = 0.5 * (S_G + S_G.T)
+    if not np.min(np.linalg.eigvalsh(S_G)) > _ARROW_RCOND_GRAM:
+        raise ArrowFallback("matrix of the data without priors badly conditioned")
+    logdet += np.linalg.slogdet(S_G)[1] + 2 * np.sum(np.log(diag_P))
+    return logdet
 
 
 def _cholesky_inverse(c_and_lower):

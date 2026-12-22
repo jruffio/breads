@@ -795,6 +795,14 @@ def hc_atmgrid_splinefm_jwst_ifu_cal(nonlin_paras, cubeobj,
     N_cols = 1 + Nrows * N_nodes + Nrows * N_KL
     M = _assemble_csr(row_pieces, comp_model, Nd, N_cols, Nrows, N_nodes, N_KL)
     M.eliminate_zeros()  # the dense original has exact zeros there too
+
+    # Block structure of the linear parameters, for the block solver of breads.fit.fitfm (fit_arrow): the planet column
+    # (-1) is non-zero on all the pixels, the spline and KL columns of the k-th selected detector row are non-zero only
+    # on the pixels of that row (block k).
+    column_blocks = np.full(N_cols, -1, dtype=np.intp)
+    column_blocks[1:1 + Nrows * N_nodes] = np.repeat(np.arange(Nrows), N_nodes)
+    column_blocks[1 + Nrows * N_nodes:] = np.repeat(np.arange(Nrows), N_KL)
+    extra_outputs["column_blocks"] = column_blocks
     if not sparse_output:
         M = M.toarray()
 
