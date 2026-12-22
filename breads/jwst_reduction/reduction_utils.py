@@ -1889,11 +1889,18 @@ def compute_normalized_stellar_spectrum(cal_files, utils_dir, combined_contnorm_
                                         mask_charge_transfer_radius=None, mppool=None,
                                         ra_dec_point_sources=None,aper_rad=None,
                                         overwrite=False,targetname=None,
-                                        spline3d_prior_filename=None, spline_basis=None, threshold_badpix=10):
+                                        spline3d_prior_filename=None, spline_basis=None, threshold_badpix=10,
+                                        slice_distortion=None):
     """
 
     Parameters
     ----------
+    slice_distortion : None, True, str or dict
+        Correction of the NIRSpec slice distortion (JWSTNirspec_cal.apply_slice_distortion), applied to the coordinates
+        after they are computed and before the centroid correction, as in compute_3dsplines and compute_snr_grid. It
+        only matters with a 3D spline prior (spline3d_prior_filename), which is evaluated at the pixel coordinates:
+        use the same setting as for the fit of that 3D spline. None (default): no correction. True: the default file
+        of the grating and detector in $BREADS_DATA/NIRSpec_slice_distortion.
     threshold_badpix : float
         Threshold of the bad pixel identification (compute_advanced_badpix), in units of the median absolute
         deviation of the residuals. Default 10. A higher value (e.g. 50) flags fewer pixels, e.g. for fields with
@@ -1954,7 +1961,11 @@ def compute_normalized_stellar_spectrum(cal_files, utils_dir, combined_contnorm_
             # Define a series of processing tasks to be performed on each input file.
             preproc_task_list = [
                 ["compute_med_filt_badpix", {"window_size": 50, "mad_threshold": 50}, True, True],# True,True means "save data and load if you can"
-                ["compute_coordinates_arrays", {'targname': targetname}, True, True],
+                ["compute_coordinates_arrays", {'targname': targetname}, True, True]]
+            if slice_distortion:
+                # slice distortion on the cached (uncorrected) coordinates, before the centroid correction
+                preproc_task_list.append(["apply_slice_distortion", {"distortion_filename": slice_distortion}])
+            preproc_task_list += [
                 ["apply_coords_offset", {"coords_offset": coords_offset,"coords_filename":_coords_filename}],
                 ["compute_starspectrum_contnorm", {"wv_nodes": wv_nodes,"threshold_badpix": 100, "iterative": False,"spline3d_prior_filename":spline3d_prior_filename,
                                                    "mppool": mppool}, True, True],
