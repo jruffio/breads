@@ -2632,7 +2632,9 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                     save_pickle=True,
                     ifucoords=False,
                     threshold_badpix=10,
-                    N_pix_min=None, slice_distortion=None, subtract_maps=None):
+                    N_pix_min=None, slice_distortion=None, subtract_maps=None, subtract_maps_noise=None):
+    # subtract_maps_noise: None (default) or a list of 2D noise maps (1 sigma), one per cal file, of subtract_maps,
+    # added in quadrature to the noise of each cal file (as subtract_map_noise in compute_snr_grid).
     # subtract_maps: None (default) or a list of 2D detector maps, one per cal file (same order as cal_files), each
     # subtracted from the data of its cal file after the preprocessing (after the star subtraction in the "1dspline"
     # modes), as subtract_map in compute_snr_grid; e.g. the star-subtraction residual (IM_SUB) of the same exposure in
@@ -2694,6 +2696,9 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
     pickle_filename = os.path.join(utils_dir, splitbasename[0] + "_" + splitbasename[1] + "_" + splitbasename[
         3] + pickle_suffix + ".pkl")
 
+    if subtract_maps_noise is not None:
+        assert len(subtract_maps_noise) == len(cal_files), "subtract_maps_noise must have one map per cal file"
+        load_pickle, save_pickle = False, False
     if subtract_maps is not None:
         assert len(subtract_maps) == len(cal_files), "subtract_maps must have one map per cal file"
         load_pickle, save_pickle = False, False  # the pickle would not know about the subtracted maps
@@ -2734,6 +2739,8 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
 
             if subtract_maps is not None:
                 dataobj.data = dataobj.data - subtract_maps[file_index]
+            if subtract_maps_noise is not None:
+                dataobj.noise = np.sqrt(dataobj.noise ** 2 + subtract_maps_noise[file_index] ** 2)
 
             if slice_distortion:
                 dataobj.apply_slice_distortion(distortion_filename=slice_distortion)
@@ -3452,7 +3459,11 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
                     use_stpsf=False, use_breadspsf=True,
                     ifucoords=False,
                      scale_noise=True,
-                     flatfield = None,subtract_map=None, threshold_badpix=10, return_fm=False, slice_distortion=None):
+                     flatfield = None,subtract_map=None, threshold_badpix=10, return_fm=False, slice_distortion=None,
+                     subtract_map_noise=None):
+    # subtract_map_noise: None (default) or a 2D noise map (1 sigma, same units as the data) of subtract_map, added in
+    # quadrature to the noise of the data, since subtracting a noisy map adds its noise (e.g. the noise of the other
+    # roll's exposure whose residual is subtracted; 0 where nothing is subtracted).
     # threshold_badpix: outlier threshold of the bad pixel identification (compute_advanced_badpix, cached in the
     # star subtraction file of each cal file; move that file aside to recompute it with another threshold).
     # return_fm: if True, skip the grid search and return (dataobj, fm_func, fm_paras) of the first cal file, set up
@@ -3609,6 +3620,8 @@ def compute_snr_grid(cal_files, utils_dir, out_dir,
             dataobj.noise /= flatfield
         if subtract_map is not None:
             dataobj.data -= subtract_map
+        if subtract_map_noise is not None:
+            dataobj.noise = np.sqrt(dataobj.noise ** 2 + subtract_map_noise ** 2)
 
         if stellar_features0 is None:
             hdulist = fits.open(dataobj.default_filenames["compute_starsubtraction"])
