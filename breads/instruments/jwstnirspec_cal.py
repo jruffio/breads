@@ -37,7 +37,8 @@ def read_slice_distortion_metadata(filename):
     """
     Versions recorded in a slice distortion file: the comment lines "# key: value" at the top of the file, e.g.
     "# CAL_VER: 3.0.0", "# CRDS_CTX: jwst_1584.pmap", "# R_IFUSLI: crds://jwst_nirspec_ifuslicer_0019.asdf". Returns a
-    dict (empty for a file without such lines, e.g. older files).
+    dict (empty for a file without such lines, e.g. older files). Also "# IFU_Y_SCALE: <float>" (a plate scale error
+    along the slices, see apply_slice_distortion), read as a float.
     """
     metadata = {}
     with open(filename) as f:
@@ -50,6 +51,8 @@ def read_slice_distortion_metadata(filename):
                 key = key.strip()
                 if key == "CAL_VER" or key == "CRDS_CTX" or key in SLICE_DISTORTION_WCS_KEYWORDS:
                     metadata[key] = value.strip()
+                elif key == "IFU_Y_SCALE":
+                    metadata[key] = float(value.split()[0])
     return metadata
 
 
@@ -779,6 +782,13 @@ class JWSTNirspec_cal(JWST_IFUs):
         next; rounded for interpolated maps). Pixels of slices not in the file are not corrected (a warning is
         printed).
 
+        IFU y plate scale: if the file has a comment line "# IFU_Y_SCALE: e" (e.g. -0.0087), the IFU y coordinates
+        (along the slices) measured by the pipeline are e too large relative to the field center (a point at field
+        position y is measured at y + e y), so after the per-slice offsets they are corrected as
+            y -= e (y - y_center),
+        with y_center the middle of the IFU y range of the pixels of this cal file (the field center; the same
+        reference as the eps Eri measurement of 2026-12-23, report claude_test/20261223_platescale_report). Files
+        without that line: no correction (as before).
         Versions: the distortion is measured on coordinates computed by the JWST pipeline (assign_wcs) with given CRDS
         reference files, so it is only valid for data reduced the same way. The file records, in comment lines
         "# key: value", the pipeline version (CAL_VER), the CRDS context (CRDS_CTX) and the reference files of the IFU
@@ -879,6 +889,14 @@ class JWSTNirspec_cal(JWST_IFUs):
         ifux, ifuy = self.get_ifu_coords()
         ifux = ifux - offset_x
         ifuy = ifuy - offset_y
+        # plate scale along the slices, about the field center of this cal file
+        y_scale = metadata.get("IFU_Y_SCALE", 0.0)
+        if y_scale != 0:
+            finite = np.isfinite(ifuy) & np.isfinite(slice_map)
+            y_center = 0.5 * (np.min(ifuy[finite]) + np.max(ifuy[finite]))
+            ifuy = np.array(ifuy, dtype=float)
+            ifuy[finite] = ifuy[finite] - y_scale * (ifuy[finite] - y_center)  # pixels in the slices only
+        self.breads_header["SLICDYSC"] = (float(y_scale), "IFU y plate scale corrected (SLICDIST file)")
         if "ifu" in self.breads_header['COORDS']:
             self.x, self.y = ifux, ifuy
         else:

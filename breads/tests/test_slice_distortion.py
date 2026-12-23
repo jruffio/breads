@@ -247,3 +247,23 @@ def test_filename_true_and_per_detector(tmp_path, monkeypatch):
     with_dict = make_dataobj()
     with_dict.apply_slice_distortion({"nrs1": filename, "nrs2": "not_this_one.csv"})
     assert np.array_equal(with_dict.x, expected.x) and np.array_equal(with_dict.y, expected.y)
+
+
+def test_ifu_y_scale(tmp_path):
+    """A file with "# IFU_Y_SCALE: e": after the per-slice offsets, y -= e (y - y_center) for the pixels in the slices,
+    y_center = middle of their IFU y range; files without the line are unchanged (previous test)."""
+    filename = write_distortion(tmp_path)
+    text = open(filename).read()
+    with open(filename, "w") as f:
+        f.write("# IFU_Y_SCALE: -0.0087\n" + text)
+    dataobj = make_dataobj()
+    x0, y0 = dataobj.x.copy(), dataobj.y.copy()
+    dataobj.apply_slice_distortion(filename)
+    dx, dy = expected_offsets(dataobj)
+    finite = np.isfinite(dataobj.trace_id_map)
+    y1 = (y0 - dy)[finite]
+    center = 0.5 * (y1.min() + y1.max())
+    assert np.allclose(dataobj.x[finite], (x0 - dx)[finite])
+    assert np.allclose(dataobj.y[finite], y1 + 0.0087 * (y1 - center))
+    assert dataobj.y[0, 0] == y0[0, 0]  # pixel outside of the slices: unchanged
+    assert dataobj.breads_header["SLICDYSC"][0] == -0.0087
