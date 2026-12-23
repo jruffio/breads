@@ -2632,7 +2632,11 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                     save_pickle=True,
                     ifucoords=False,
                     threshold_badpix=10,
-                    N_pix_min=None):
+                    N_pix_min=None, slice_distortion=None):
+    # slice_distortion: None (default, no correction), True (default file of the grating and detector in
+    # $BREADS_DATA/NIRSpec_slice_distortion), a file name, or a dict {detector: file name}. Applied to the coordinates
+    # of each cal file after its preprocessing and before the centroid correction, as in compute_snr_grid: use the
+    # same setting as for the fit of the centroids (coords_filename / coords_filename_filter).
     # - modes:
     # 	- raw
     # 	- 1dspline
@@ -2720,6 +2724,9 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                                                      "combined_contnorm_filename": combined_contnorm_spec_filename}]
             preproc_task_list.append(_task)
             dataobj.run_preproc_list(save_utils=True, load_utils=True, preproc_task_list=preproc_task_list)
+
+            if slice_distortion:
+                dataobj.apply_slice_distortion(distortion_filename=slice_distortion)
 
             # Recenter the coordinates with a single centroid file for all frames, or with the per-frame centroid files, if any
             if coords_filename is not None:
