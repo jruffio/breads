@@ -2632,7 +2632,11 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                     save_pickle=True,
                     ifucoords=False,
                     threshold_badpix=10,
-                    N_pix_min=None, slice_distortion=None):
+                    N_pix_min=None, slice_distortion=None, subtract_maps=None):
+    # subtract_maps: None (default) or a list of 2D detector maps, one per cal file (same order as cal_files), each
+    # subtracted from the data of its cal file after the preprocessing (after the star subtraction in the "1dspline"
+    # modes), as subtract_map in compute_snr_grid; e.g. the star-subtraction residual (IM_SUB) of the same exposure in
+    # another roll, with 0 where it is not valid. A cached pickle of the combined object is not used with it.
     # slice_distortion: None (default, no correction), True (default file of the grating and detector in
     # $BREADS_DATA/NIRSpec_slice_distortion), a file name, or a dict {detector: file name}. Applied to the coordinates
     # of each cal file after its preprocessing and before the centroid correction, as in compute_snr_grid: use the
@@ -2690,11 +2694,14 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
     pickle_filename = os.path.join(utils_dir, splitbasename[0] + "_" + splitbasename[1] + "_" + splitbasename[
         3] + pickle_suffix + ".pkl")
 
+    if subtract_maps is not None:
+        assert len(subtract_maps) == len(cal_files), "subtract_maps must have one map per cal file"
+        load_pickle, save_pickle = False, False  # the pickle would not know about the subtracted maps
     if load_pickle and len(glob(pickle_filename)) >= 1:
         combdataobj = JWSTNirspec_multiple_cals.load(pickle_filename)
     else:
         dataobj_list = []
-        for filename in cal_files:
+        for file_index, filename in enumerate(cal_files):
             dataobj = JWSTNirspec_cal(filename, utils_dir=utils_dir)
 
             if contnorm_suffix is not None:
@@ -2724,6 +2731,9 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                                                      "combined_contnorm_filename": combined_contnorm_spec_filename}]
             preproc_task_list.append(_task)
             dataobj.run_preproc_list(save_utils=True, load_utils=True, preproc_task_list=preproc_task_list)
+
+            if subtract_maps is not None:
+                dataobj.data = dataobj.data - subtract_maps[file_index]
 
             if slice_distortion:
                 dataobj.apply_slice_distortion(distortion_filename=slice_distortion)
