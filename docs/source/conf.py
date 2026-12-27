@@ -81,6 +81,9 @@ exclude_patterns = []
 # a list of builtin themes.
 #
 html_theme = 'sphinx_rtd_theme'
+# Show the sections of the pages (e.g. of the long tutorial notebooks) in the left navigation menu: the tutorial
+# sections sit 5 levels below the root (Tutorials > JWST > NIRSpec > notebook > section), deeper than the default 4
+html_theme_options = {"navigation_depth": 6}
 
 # Add any paths that contain custom static files (such as style sheets) here,
 # relative to this directory. They are copied after the builtin static files,
