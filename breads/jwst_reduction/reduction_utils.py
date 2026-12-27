@@ -2181,7 +2181,7 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
                             coords_filename=None,
                             coords_filename_filter=None, numthreads=1, spline3d_suffix="", overwrite=False,
                             mask_charge_transfer_radius=None, iterative_3dspline=True, prior3d=None,
-                            prior3d_kwargs=None, slice_distortion=None, fast_3dspline=True):
+                            prior3d_kwargs=None, slice_distortion=None, fast_3dspline=True, subtract_comp=None):
     """
     Fit one 3D spline to the nrs1 and nrs2 cal files of a NIRSpec IFU sequence together (continuum normalization, then
     star subtraction), instead of one 3D spline per detector as in compute_3dsplines.
@@ -2231,6 +2231,15 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
         A file name, or a dict {"nrs1": file, "nrs2": file}: that file. It is applied to each cal file right after
         run_preproc_list, before any centroid correction, mask or fit, as the recentering is: the cached
         preprocessing products always hold uncorrected coordinates.
+    subtract_comp : dict or None
+        Companion model subtracted from the data before the fits, as in compute_3dsplines (e.g. for the iterative
+        self-subtraction correction of ADI/SDI: the companion is removed so that the 3D spline of the star does not
+        absorb it). None (default): nothing subtracted. Keys: "centroid" ([dRA, dDec] of the companion, arcsec),
+        "OWA" (radius around it, arcsec, where the model is subtracted), "spectrum_func" (its flux in MJy versus
+        wavelength in micron, covering both detectors), and optionally "use_breadspsf" (True, the default BreadsPSF
+        of each detector, or {"nrs1": file, "nrs2": file}). The model (project_psf_model, mode "breadspsf") is computed
+        for each cal file with the BreadsPSF of its detector, before the files are stacked. Since the output names do
+        not say whether a companion was subtracted, use a different spline3d_suffix.
 
     Returns
     -------
@@ -2260,10 +2269,25 @@ def compute_3dsplines_joint(cal_files_dict, utils_dir, targetname, combined_cont
                                                   centroid_per_frame=True,
                                                   mask_charge_transfer_radius=mask_charge_transfer_radius,
                                                   slice_distortion=slice_distortion)
+    # Companion model subtracted from each file, with the BreadsPSF of its detector (optional). With coords_filename,
+    # the centroid correction is then applied to each file here, before the model (on corrected coordinates), instead
+    # of on the stacked object below.
+    if subtract_comp is not None:
+        from breads.jwst_tools.fitpsf import project_psf_model
+        for dataobj in dataobj_list:
+            if coords_filename is not None:
+                dataobj.apply_coords_offset(coords_filename=coords_filename)
+            psf = subtract_comp.get("use_breadspsf", True)
+            if isinstance(psf, dict):
+                psf = psf[dataobj.priheader["DETECTOR"].strip().lower()]
+            projected_model = project_psf_model(dataobj, save_utils=False, mode="breadspsf",
+                                                centroid=subtract_comp["centroid"], OWA=subtract_comp["OWA"],
+                                                spectrum_func=subtract_comp["spectrum_func"], use_breadspsf=psf)
+            dataobj.data = dataobj.data - projected_model
     combdataobj = JWSTNirspec_multiple_cals(dataobj_list)
     del dataobj_list  # the arrays are copied in combdataobj
     # One centroid correction for all the files of both detectors (optional; the per-file corrections are then skipped)
-    if coords_filename is not None:
+    if coords_filename is not None and subtract_comp is None:
         combdataobj.apply_coords_offset(coords_filename=coords_filename)
 
     # Names without the detector: <program/observation/visit>_<exposure sequence>
