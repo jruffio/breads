@@ -3460,8 +3460,8 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
     targetname : str
         Name of the star for the coordinates.
     start_spectrum : dict {detector: (wavelengths, flux)}
-        Companion spectrum (micron, MJy) of the first iteration, for both detectors. It should cover the whole band: it is
-        kept at the edges, where no spectrum is extracted.
+        Companion spectrum (micron, MJy) of the first iteration, for both detectors. It is kept at the edges of
+        the band, where no spectrum is extracted (interpolated between the detectors if it does not cover them).
     detectors : list of str
         Detectors to extract. The spectrum of the other one stays the starting one.
     n_iter : int
@@ -3577,11 +3577,11 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
         companion_files = {}
         for label, roll in rolls.items():
             pixels = {key: np.concatenate([p[2][key] for p in own[label]]) for key in own[label][0][2]}
-            companion = np.zeros(pixels["psf"].shape)
-            for wv, flux in spectra.values():
-                good = np.isfinite(flux)
-                inside = (pixels["wavelengths"] >= wv[good][0]) & (pixels["wavelengths"] <= wv[good][-1])
-                companion[inside] = (pixels["psf"] * np.interp(pixels["wavelengths"], wv[good], flux[good]))[inside]
+            # one spectrum for both detectors, interpolated where nothing is extracted between them (the companion is there too)
+            wv, flux = [np.concatenate([spectrum[k] for spectrum in spectra.values()]) for k in range(2)]
+            order = np.argsort(wv)
+            order = order[np.isfinite(flux[order])]
+            companion = pixels["psf"] * np.interp(pixels["wavelengths"], wv[order], flux[order], left=0, right=0)
             companion_files[label] = os.path.join(roll["out_dir"], f"{name}_{label}_companion_3dspline.fits")
             fit = fits_3d[label]
             absorbed = fit_companion_3dspline(pixels, fit["stamps"], fit["spline3d"], fit["reg_std_map"], fit["wv_ref"],
