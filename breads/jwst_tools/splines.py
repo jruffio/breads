@@ -551,6 +551,19 @@ def _stamp_pixel_indices(spline3d, stamp_list, data, noise, wvs, scaled_x, scale
     return pixels
 
 
+def contnorm_prior_3dspline(contnorm_paras, noise_floor, prior_nsigma=10):
+    """
+    Prior on the parameters of the star subtraction 3D spline, from the 3D spline of the continuum normalization:
+    centered on its parameters, with their absolute value as the standard deviation (so that the prior never drives the
+    fit), and at least prior_nsigma x noise_floor. Returns the mean and the standard deviation.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)   # all-NaN parameters (not fitted in any stamp)
+        mean = np.nanmedian(contnorm_paras, axis=(0, 1))
+    mean[~np.isfinite(mean)] = 0
+    return mean, np.maximum(np.abs(mean), prior_nsigma * noise_floor)
+
+
 def radial_prior_3dspline(spline3d, x, y, wavelengths, data, noise, bad_pixels, annulus_width=0.1, radial_nsigma=5,
                           prior_nsigma=10, faint_fraction=0.1, end_plane_frac=0.1, min_points_annulus=10,
                           wv_window_frac=2e-3):
@@ -688,7 +701,7 @@ def radial_prior_3dspline(spline3d, x, y, wavelengths, data, noise, bad_pixels, 
 def fit_3dspline(dataobj, spline3d,
                  stellar_features=None,
                  threshold=10, reg_mean_map=None, reg_std_map=None,
-                 max_cores = 1, fast=True, solver="sparse"):
+                 max_cores = 1, fast=True, solver="sparse", stamps=None):
     """
     Fit a 3D spline (x, y, wavelength) to the point cloud of an IFU data object, stamp by stamp.
 
@@ -721,6 +734,9 @@ def fit_3dspline(dataobj, spline3d,
         Least squares solver of each stamp. "sparse" (default, user 2026-12-22): breads.fit.fit_linear_sparse, same maths (same parameters and errors up to the rounding errors), with less
         work on the matrices of the parameters (only the diagonal of their covariance, except for the B-spline bases,
         and no condition number warning). "fitfm": breads.fit.fitfm (original). Usually combined with fast=True.
+
+    stamps : list or None
+        Stamps to fit (some of spline3d.stamps()). None: all of them.
 
     If spline3d.flux_wv_power is not 0, the spline is fitted to data * (wavelengths / WV_REF)**flux_wv_power (noise
     scaled the same way; see breads.jwst_tools.spline3d): the parameters (and the priors reg_mean_map, reg_std_map)
@@ -803,7 +819,7 @@ def fit_3dspline(dataobj, spline3d,
     spline3d_merr_paras_np[:] = np.full(spline3d_paras_shape,np.nan, dtype=np.float32)
 
     # Small stamps fitted independently, because fitting the whole field at once would not be tractable.
-    stamp_list = spline3d.stamps()
+    stamp_list = spline3d.stamps() if stamps is None else stamps
 
     _init_args = (
         data_mp, data_shape,

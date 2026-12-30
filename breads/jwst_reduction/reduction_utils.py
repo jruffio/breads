@@ -52,7 +52,8 @@ from breads.instruments.jwst_IFUs import untangle_dq
 from breads.instruments.jwstnirspec_multiple_cals import JWSTNirspec_multiple_cals
 from breads.instruments.jwstmiri_multiple_cals import JWSTMiri_multiple_cals
 from breads.fit import fitfm
-from breads.utils import get_spline_model,get_breads_commit
+from types import SimpleNamespace
+from breads.utils import get_spline_model, get_breads_commit, rotate_coordinates
 import breads.jwst_tools.plotting
 from breads.jwst_tools.plotting import filter_big_triangles
 from breads.jwst_tools.fitpsf import fitpsf,project_psf_model
@@ -62,7 +63,8 @@ import breads.jwst_tools.default_miri as default_miri
 from breads.jwst_tools.default_miri import sub_band_from_name
 
 from breads.jwst_tools.build_cube import build_cube
-from breads.jwst_tools.splines import evaluate_3dspline, evaluate_3dspline_pointcloud, fit_3dspline, normalize_rows
+from breads.jwst_tools.splines import (contnorm_prior_3dspline, evaluate_3dspline, evaluate_3dspline_pointcloud, fit_3dspline,
+                                       normalize_rows)
 from breads.jwst_tools.spline1d import Spline1D
 from breads.jwst_tools.spline3d import Spline3D
 from breads.fm.hc_atmgrid_splinefm_jwst_ifu_cal import hc_atmgrid_splinefm_jwst_ifu_cal
@@ -2641,20 +2643,6 @@ def compute_3dsplines_miri(cal_files, channel, utils_dir, targetname, combined_c
     return combdataobj
 
 
-def _keep_rows_near_grid(dataobj, x_vec, y_vec, aper_radius):
-    """Remove from a data object the detector rows that never come within aper_radius of the grid (x_vec, y_vec)."""
-    shape = dataobj.data.shape
-    with np.errstate(invalid="ignore"):
-        near = ((dataobj.x > np.min(x_vec) - aper_radius) & (dataobj.x < np.max(x_vec) + aper_radius) &
-                (dataobj.y > np.min(y_vec) - aper_radius) & (dataobj.y < np.max(y_vec) + aper_radius))
-    rows = np.flatnonzero(near.any(axis=1))
-    if rows.size == 0:
-        rows = np.arange(1)  # nothing near the grid in this exposure: one row, so that the arrays are not empty
-    for name, value in list(vars(dataobj).items()):
-        if isinstance(value, np.ndarray) and value.shape == shape:
-            setattr(dataobj, name, value[rows])
-
-
 def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filename, coords_filename_filter=None, coords_filename=None,
                     mode="raw", suffix=None, contnorm_suffix=None,
                     x_vec=None, y_vec=None, wv_sampling=None,
@@ -2671,7 +2659,9 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                     ifucoords=False,
                     threshold_badpix=10,
                     N_pix_min=None, slice_distortion=None, subtract_maps=None, subtract_maps_noise=None,
-                    only_rows_near_grid=False):
+                    only_rows_near_grid=False, starsub_3dspline_filename=None):
+    # starsub_3dspline_filename: star subtraction 3D spline of these data (compute_3dsplines or compute_3dsplines_joint):
+    # the pixels that this fit rejected as bad are not used. None (default): they are used.
     # only_rows_near_grid: if True, only the detector rows that come within aper_radius of the grid are kept, after the
     # preprocessing. Same cube, but much faster for a small grid. Not with a pickle, nor in mode "RDI".
     # subtract_maps_noise: None (default) or a list of 2D noise maps (1 sigma), one per cal file, of subtract_maps,
@@ -2782,6 +2772,13 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
             preproc_task_list.append(_task)
             dataobj.run_preproc_list(save_utils=True, load_utils=True, preproc_task_list=preproc_task_list)
 
+            if starsub_3dspline_filename is not None:
+                with fits.open(starsub_3dspline_filename, memmap=True) as hdulist:
+                    file_ids = {value: int(key[4:]) for key, value in hdulist["BREADS"].header.items()
+                                if key.startswith("FILE") and key[4:].isdigit()}
+                    first_row = file_ids[os.path.basename(filename)] * dataobj.data.shape[0]
+                    kept = np.isfinite(hdulist["BADPIX"].data[first_row:first_row + dataobj.data.shape[0]])
+                dataobj.bad_pixels = np.where(kept, dataobj.bad_pixels, np.nan)
             if subtract_maps is not None:
                 dataobj.data = dataobj.data - subtract_maps[file_index]
                 # pixels without a valid value to subtract: not used (their full residual would end up in the cube)
@@ -2843,7 +2840,16 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                     dataobj.bad_pixels = _badpix_map_cp
 
             if only_rows_near_grid:
-                _keep_rows_near_grid(dataobj, x_vec, y_vec, aper_radius)
+                with np.errstate(invalid="ignore"):
+                    near = ((dataobj.x > np.min(x_vec) - aper_radius) & (dataobj.x < np.max(x_vec) + aper_radius) &
+                            (dataobj.y > np.min(y_vec) - aper_radius) & (dataobj.y < np.max(y_vec) + aper_radius))
+                rows = np.flatnonzero(near.any(axis=1))
+                if rows.size == 0:
+                    rows = np.arange(1)  # nothing near the grid in this exposure: one row, no empty arrays
+                shape = dataobj.data.shape
+                for name, value in list(vars(dataobj).items()):
+                    if isinstance(value, np.ndarray) and value.shape == shape:
+                        setattr(dataobj, name, value[rows])
 
             dataobj_list.append(dataobj)
 
@@ -3331,7 +3337,7 @@ def smooth_residual_rows(residual, wavelengths, noise, bad_pixels, star_model, s
     """
     Smooth each detector row of a star subtraction residual along the wavelengths, with a 1D spline.
 
-    Used by iterative_adi_two_rolls: what a 3D spline gets wrong is smooth in wavelength, so the smoothed residual
+    Used by iterative_adi_sdi: what a 3D spline gets wrong is smooth in wavelength, so the smoothed residual
     holds these errors without the noise of the pixels. Each row is fitted with a spline (times the stellar features)
     by normalize_rows, with a weak prior (mean 0, standard deviation: half of the brightest star flux of the row) that
     only matters where a row has no good pixels. The fit is then evaluated on all the pixels of the row between its
@@ -3377,269 +3383,98 @@ def smooth_residual_rows(residual, wavelengths, noise, bad_pixels, star_model, s
     return smooth
 
 
-def rejected_pixel_masks(cal_files, starsub_3dspline_filename):
+def fit_companion_3dspline(pixels, stamps, spline3d, reg_std_map, wv_ref, companion, out_filename, max_cores=1):
     """
-    Pixels kept by the 3D spline fit of a roll: list of 2d arrays (one per cal file), 0 = kept, nan = rejected or not
-    fitted. Added to the maps given to cube_extraction (subtract_maps), so that the cube of this roll does not use the
-    pixels that its own 3D spline fit identified as bad.
-    """
-    masks = []
-    with fits.open(starsub_3dspline_filename, memmap=True) as hdulist:
-        header = hdulist["BREADS"].header
-        file_ids = {header[key]: int(key[4:]) for key in header if key.startswith("FILE") and key[4:].isdigit()}
-        n_rows = hdulist["BADPIX"].data.shape[0] // len(file_ids)
-        for filename in cal_files:
-            first_row = file_ids[os.path.basename(filename)] * n_rows
-            rows = slice(first_row, first_row + n_rows)
-            kept = np.isfinite(hdulist["BADPIX"].data[rows]) & np.isfinite(hdulist["STARMODEL"].data[rows])
-            masks.append(np.where(kept, 0, np.nan))
-    return masks
+    3D spline fit of a companion model alone, with the noise, bad pixels and prior widths of the star subtraction: this
+    is what the 3D spline of the star absorbed of the companion.
 
-
-def companion_spectrum_function(spectra):
-    """Flux (MJy) versus wavelength from {"nrs1": (wv, flux), "nrs2": (wv, flux)}; 0 outside and in the detector gap."""
-    wvs = np.concatenate([spectra[detector][0] for detector in ["nrs1", "nrs2"]])
-    flux = np.concatenate([spectra[detector][1] for detector in ["nrs1", "nrs2"]])
-    order = np.argsort(wvs)
-    wvs, flux = wvs[order], flux[order]
-    good = np.isfinite(flux)
-    gap = (spectra["nrs1"][0][-1], spectra["nrs2"][0][0])
-
-    def spectrum_func(wv):
-        out = np.interp(wv, wvs[good], flux[good], left=0, right=0)
-        if gap[1] > gap[0]:
-            out = np.where((wv > gap[0]) & (wv < gap[1]), 0, out)
-        return out
-    return spectrum_func
-
-
-class _Spline3DSubset(Spline3D):
-    """Spline3D that only fits some of its stamps (attribute stamp_subset)."""
-    def stamps(self):
-        return self.stamp_subset
-
-
-class _PixelList:
-    """Pixels of several exposures as 1-row images, with what fit_3dspline needs from a data object."""
-    def __init__(self, data, noise, wavelengths, bad_pixels, ifux, ifuy, wv_ref):
-        self.data, self.noise, self.wavelengths, self.bad_pixels = [np.asarray(a)[None, :] for a in
-                                                                    (data, noise, wavelengths, bad_pixels)]
-        self.ifux, self.ifuy = np.asarray(ifux)[None, :], np.asarray(ifuy)[None, :]
-        self.breads_header = {"WV_REF": wv_ref}
-
-    def get_ifu_coords(self):
-        return self.ifux, self.ifuy
-
-
-def _prepare_roll(roll, detectors, targetname, slice_distortion):
-    """Prepared data objects of a roll (list, in the order of the detectors), with their centroid correction."""
-    dataobjs = []
-    for detector in detectors:
-        new = _prepare_cal_dataobj_list(roll["cal_files"][detector], roll["utils_dir"], targetname,
-                                        roll["contnorm"][detector], coords_filename=roll.get("coords_filename"),
-                                        coords_filename_filter=roll.get("coords_filename_filter"),
-                                        slice_distortion=slice_distortion)
-        if roll.get("coords_filename") is not None:
-            for dataobj in new:
-                dataobj.apply_coords_offset(coords_filename=roll["coords_filename"])
-        dataobjs += new
-    return dataobjs
-
-
-def _starsub_file_ids(starsub_header):
-    return {starsub_header[key]: int(key[4:]) for key in starsub_header if key.startswith("FILE") and key[4:].isdigit()}
-
-
-def starsub_prior(contnorm_3dspline_filename, prior_nsigma=10):
-    """Standard deviation of the prior of the star subtraction 3D spline, as in compute_starsubtraction_3dspline."""
-    with fits.open(contnorm_3dspline_filename) as hdulist:
-        paras = hdulist["SPLINE_PARAS0"].data
-        noise_floor = hdulist["BREADS"].header["3DSPLNFL"]
-    with np.errstate(all="ignore"):
-        mean = np.nanmedian(paras, axis=(0, 1))
-    return np.maximum(np.abs(np.nan_to_num(mean)), prior_nsigma * noise_floor)
-
-
-def _node_cells(spline3d, x, y):
-    """Node intervals (iy, ix) of the scaled coordinates x, y (-1: outside of the nodes or nan)."""
-    out = []
-    for nodes, values in ((spline3d.y_nodes, y), (spline3d.x_nodes, x)):
-        spacing = (nodes[-1] - nodes[0]) / (len(nodes) - 1)
-        with np.errstate(invalid="ignore"):
-            index = np.floor((values - nodes[0]) / spacing)
-        out.append(np.where(np.isfinite(index) & (index >= 0) & (index < len(nodes) - 1), index, -1).astype(np.int32))
-    return out
-
-
-def _pixels_in_stamps(spline3d, stamps, x, y):
-    """Boolean map of the pixels in the extended area of any of the stamps (scaled coordinates x, y)."""
-    cells = np.zeros((len(spline3d.y_nodes), len(spline3d.x_nodes)), dtype=bool)  # last row and column: always False
-    for k0, k1, k2, k3, l0, l1, l2, l3, m0, m1 in stamps:
-        cells[l0:l3, k0:k3] = True
-    iy, ix = _node_cells(spline3d, x, y)
-    return cells[iy, ix] & (iy >= 0) & (ix >= 0)
-
-
-def companion_pixels(roll, companion_xy, targetname, subtract_OWA=0.3, slice_distortion=True, use_breadspsf=True,
-                     detectors=("nrs1", "nrs2")):
-    """
-    Pixels of a roll in the stamps of its 3D spline that touch the companion model (within subtract_OWA of it), with
-    the companion model for a spectrum equal to 1. Prepared once, used by fit_companion_3dspline at each iteration.
-
-    Returns a dict of 1d arrays over these pixels ("file_index": index in the list of cal files of all the detectors,
-    "pixel": flat index in the image, "wavelengths", "ifux", "ifuy", "noise", "bad_pixels", "star", "psf"), and
-    "spline3d" (3D spline restricted to these stamps), "wv_ref", "reg_std".
-    """
-    contnorm_filename, starsub_filename = roll["spline3d_files"]
-    spline3d = Spline3D.from_file(starsub_filename)
-    cache_filename = os.path.join(roll["utils_dir"], os.path.basename(starsub_filename).replace(
-        ".fits", "_companion_pixels_{0:.1f}_{1:.1f}mas_OWA{2:.2f}.npz".format(*[1e3 * c for c in companion_xy],
-                                                                              subtract_OWA)))
-    if os.path.exists(cache_filename):
-        print(f"Loading {cache_filename}", flush=True)
-        with np.load(cache_filename) as saved:
-            pixels = {key: saved[key] for key in saved.files}
-        subset = copy(spline3d)
-        subset.__class__ = _Spline3DSubset
-        subset.stamp_subset = [tuple(int(i) for i in stamp) for stamp in pixels.pop("stamps")]
-        pixels.update(spline3d=subset, wv_ref=float(pixels["wv_ref"]))
-        return pixels
-    with fits.open(contnorm_filename) as hdulist:
-        star_func = interp1d(hdulist["WAVE"].data, hdulist["COM_FLUXES"].data, bounds_error=False, fill_value=1)
-    dataobjs = _prepare_roll(roll, detectors, targetname, slice_distortion)
-    wv_ref = dataobjs[0].breads_header["WV_REF"]
-    pixels = {key: [] for key in ("file_index", "pixel", "wavelengths", "ifux", "ifuy", "noise", "bad_pixels",
-                                                "star", "psf")}
-    models = []
-    for dataobj in dataobjs:
-        models.append(project_psf_model(dataobj, mode="breadspsf", centroid=list(companion_xy), OWA=subtract_OWA,
-                                        spectrum_func=None, use_breadspsf=use_breadspsf))
-    # stamps with companion model in them, from all the exposures
-    all_stamps = spline3d.stamps()
-    occupied = np.zeros((len(spline3d.y_nodes), len(spline3d.x_nodes)), dtype=bool)
-    ifu_coords = [dataobj.get_ifu_coords() for dataobj in dataobjs]
-    for dataobj, model, (ifux, ifuy) in zip(dataobjs, models, ifu_coords):
-        inside = np.isfinite(model) & (model != 0)
-        iy, ix = _node_cells(spline3d, (ifux * wv_ref / dataobj.wavelengths)[inside],
-                             (ifuy * wv_ref / dataobj.wavelengths)[inside])
-        occupied[iy[(iy >= 0) & (ix >= 0)], ix[(iy >= 0) & (ix >= 0)]] = True
-    stamps = [stamp for stamp in all_stamps if occupied[stamp[4]:stamp[7], stamp[0]:stamp[3]].any()]
-    with fits.open(starsub_filename, memmap=True) as hdulist:
-        file_ids = _starsub_file_ids(hdulist["BREADS"].header)
-        filenames = [f for detector in detectors for f in roll["cal_files"][detector]]
-        for k, (dataobj, model, filename) in enumerate(zip(dataobjs, models, filenames)):
-            ifux, ifuy = ifu_coords[k]
-            x, y = ifux * wv_ref / dataobj.wavelengths, ifuy * wv_ref / dataobj.wavelengths
-            index = np.flatnonzero(_pixels_in_stamps(spline3d, stamps, x, y))
-            n_rows = dataobj.data.shape[0]
-            first_row = file_ids[os.path.basename(filename)] * n_rows
-            bad = np.array(hdulist["BADPIX"].data[first_row:first_row + n_rows])
-            for key, values in (("wavelengths", dataobj.wavelengths), ("ifux", ifux), ("ifuy", ifuy),
-                                ("noise", dataobj.noise), ("bad_pixels", bad), ("psf", np.nan_to_num(model))):
-                pixels[key].append(values.reshape(-1)[index].astype(float))
-            pixels["star"].append(star_func(pixels["wavelengths"][-1]))
-            pixels["pixel"].append(index)
-            pixels["file_index"].append(np.full(index.size, k))
-    pixels = {key: np.concatenate(values) for key, values in pixels.items()}
-    subset = copy(spline3d)
-    subset.__class__ = _Spline3DSubset
-    subset.stamp_subset = stamps
-    pixels.update(wv_ref=wv_ref, reg_std=starsub_prior(contnorm_filename))
-    np.savez(cache_filename[:-4] + ".tmp.npz", stamps=np.array(stamps), **pixels)
-    os.replace(cache_filename[:-4] + ".tmp.npz", cache_filename)  # never a partial file under the final name
-    pixels["spline3d"] = subset
-    return pixels
-
-
-def fit_companion_3dspline(pixels, spectrum_func, out_filename, max_cores=1):
-    """
-    3D spline fit of the companion model alone (same noise, bad pixels and prior widths as the star subtraction).
-
-    This is the part of the companion that the 3D spline of the star had absorbed. It is saved in out_filename (for
-    evaluate_3dspline). Returns, for each pixel of pixels, the companion model minus this fit: what the companion had
-    left in the residuals of the star subtraction (nan: rejected pixels).
-    """
-    spline3d = pixels["spline3d"]
-    companion = pixels["psf"] * spectrum_func(pixels["wavelengths"])
-    pixel_list = _PixelList(companion, pixels["noise"], pixels["wavelengths"], pixels["bad_pixels"], pixels["ifux"],
-                            pixels["ifuy"], pixels["wv_ref"])
-    model, _, _, _, paras, _, _ = fit_3dspline(pixel_list, spline3d, stellar_features=pixels["star"][None, :],
-                                               threshold=np.inf, reg_mean_map=np.zeros(pixels["reg_std"].shape),
-                                               reg_std_map=pixels["reg_std"], max_cores=max_cores)
-    header = spline3d.update_header(fits.Header({"WV_REF": pixels["wv_ref"]}))
-    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(np.array(paras), name="SPLINE_PARAS0"),
-                  fits.ImageHDU(np.zeros(paras.shape, dtype=np.float32), name="SPLINE_PARAS0_ERR")] +
-                 spline3d.to_hdus() + [fits.ImageHDU(header=header, name="BREADS")]).writeto(out_filename, overwrite=True)
-    return companion - model[0]
-
-
-def average_spectra(fluxes, errors):
-    """Average of the spectra of the rolls weighted by their errors, and its error."""
-    fluxes, errors = np.array(fluxes), np.array(errors)
-    good = np.isfinite(fluxes) & np.isfinite(errors) & (errors > 0)
-    weights = np.where(good, 1 / np.where(good, errors, 1) ** 2, 0)
-    total = weights.sum(axis=0)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        flux = np.where(total > 0, (weights * np.nan_to_num(fluxes)).sum(axis=0) / total, np.nan)
-        return flux, np.where(total > 0, 1 / np.sqrt(total), np.nan)
-
-
-def iterative_adi_two_rolls(rolls, targetname, start_spectrum, detector="nrs2", n_iter=4, suffix="ADIres",
-                                 smooth_nodes=40, subtract_OWA=0.3, x_vecs=None, y_vecs=None, numthreads=1,
-                                 slice_distortion=True, aper_radius=0.15, use_breadspsf=True):
-    """
-    ADI spectrum of a companion with two rolls that use the same dithers, where the star of each roll is modelled with
-    the 3D spline of the other roll plus the residuals of that 3D spline. With an iterative correction of the
-    self-subtraction.
-
-    Why: one 3D spline per roll assumes that the PSF is the same in all the exposures, but it changes a little with the
-    position of the star in the field, i.e. from dither to dither. These errors are nearly the same in two rolls taken
-    with the same dithers, so they can be subtracted: from each exposure, the 3D spline of the other roll, then the
-    residual (data - 3D spline) of the same dither of the other roll, pixel by pixel on the detector. It only works if
-    the PSF did not change between the two rolls (it does not for the two epochs of eps Eri, 38 days apart).
-
-    Each iteration:
-      1. the companion model (spectrum of the previous iteration x BreadsPSF) is subtracted from both rolls: this
-         changes their 3D splines and residuals around the companion;
-      2. each roll is subtracted with the 3D spline and the (smoothed) residuals of the other one, and the spectrum of
-         the companion is extracted (cube_extraction in mode "ASDI", extract_spectrum);
-      3. the new companion spectrum is the average of the two rolls weighted by their errors.
-    The pixels rejected by the 3D spline fits are not used.
-
-    The 3D splines of the star are not fitted again: with fixed bad pixels, prior and stellar spectrum, the fit is
-    linear, so the fit of (data - companion) is the fit of the data minus the fit of the companion model alone, which
-    only involves the stamps around the companion (fit_companion_3dspline, a few seconds).
-
-    The two rolls are not independent (each one is corrected with the other), so the error of the average is a lower
-    limit: compare with the scatter of the speckle spectra (last iteration).
+    Why: with these fixed, the 3D spline fit is a linear least squares fit, so the fit of (data - companion) is the fit
+    of the data minus this one. The star does not have to be fitted again when the companion model changes.
 
     Parameters
     ----------
-    rolls : dict {label: dict}, two rolls
-        Keys of each roll:
-        "cal_files": {"nrs1": list, "nrs2": list}, the files of the 3D spline fit, same dithers in both rolls;
-        "utils_dir", "out_dir": folders (intermediate products, cubes and spectra);
+    pixels : dict of 1d arrays
+        "wavelengths", "ifux", "ifuy", "noise", "bad_pixels" and "star" (stellar features) of the pixels to fit.
+    stamps : list
+        Stamps of spline3d to fit (those that contain the companion model).
+    companion : 1d array
+        Companion model at these pixels.
+    out_filename : str
+        File where the 3D spline is saved, for evaluate_3dspline.
+
+    Returns
+    -------
+    absorbed : 1d array
+        Value of the fit at the pixels (nan: not fitted).
+    """
+    image = {key: value[None, :] for key, value in pixels.items() if isinstance(value, np.ndarray)}  # 1 row
+    dataobj = SimpleNamespace(data=companion[None, :], noise=image["noise"], wavelengths=image["wavelengths"],
+                              bad_pixels=image["bad_pixels"], breads_header={"WV_REF": wv_ref},
+                              get_ifu_coords=lambda: (image["ifux"], image["ifuy"]))
+    model, _, _, _, paras, paras_err, _ = fit_3dspline(dataobj, spline3d, stellar_features=image["star"],
+                                                       threshold=np.inf, reg_mean_map=np.zeros(reg_std_map.shape),
+                                                       reg_std_map=reg_std_map, max_cores=max_cores, stamps=stamps)
+    header = spline3d.update_header(fits.Header({"WV_REF": wv_ref}))
+    fits.HDUList([fits.PrimaryHDU(), fits.ImageHDU(np.array(paras), name="SPLINE_PARAS0"),
+                  fits.ImageHDU(np.array(paras_err), name="SPLINE_PARAS0_ERR")] + spline3d.to_hdus() +
+                 [fits.ImageHDU(header=header, name="BREADS")]).writeto(out_filename, overwrite=True)
+    return np.array(model[0])
+
+
+def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs2"), n_iter=10, suffix="ADI",
+                      subtract_residuals=False, smooth_nodes=40, subtract_OWA=0.3, x_vecs=None, y_vecs=None,
+                      numthreads=1, slice_distortion=True, aper_radius=0.15, use_breadspsf=True):
+    """
+    Spectrum of a companion with ADI (two rolls) or SDI (one roll), with an iterative correction of the
+    self-subtraction.
+
+    ADI: the star of each roll is modelled with the 3D spline of the other roll. With subtract_residuals, the residuals
+    of that 3D spline in the same dither are subtracted too, pixel by pixel on the detector: one 3D spline assumes the
+    same PSF in all the exposures, but it changes a little with the position of the star on the slices, and these
+    errors are the same in two rolls with the same dithers and the star at the same position (see the HIP 65426
+    tutorial). SDI: the star is modelled with the 3D spline of the same data, with fewer wavelength nodes.
+
+    ADI only works if the PSF is the same in both rolls: take them the same day. Weeks apart, the speckles change by
+    about 30% (programs 1414, 3399 and 4982).
+
+    In both cases the 3D spline has absorbed a part of the companion. Each iteration:
+      1. companion model = spectrum of the previous iteration x BreadsPSF; what the 3D spline absorbed of it is
+         computed (fit_companion_3dspline) and removed from the star model (and from the residuals);
+      2. the star is subtracted and the spectrum of the companion is extracted in each roll (cube_extraction in mode
+         "ASDI", extract_spectrum), then averaged over the rolls (weights: pipeline errors).
+    The 3D splines of the star are never fitted again. The pixels that they rejected as bad are not used.
+
+    The iterations are linear, so their limit is extrapolated from the last ones (reduced rank extrapolation). This
+    matters for SDI, which converges slowly: 10 iterations are not enough, but their extrapolation is.
+
+    Parameters
+    ----------
+    rolls : dict {label: dict}
+        Two rolls for ADI, one for SDI. Keys of each roll:
+        "cal_files": {"nrs1": list, "nrs2": list}, the files of the 3D spline fit;
+        "utils_dir", "out_dir": folders (intermediate products; cubes and spectra);
         "contnorm": {"nrs1": file, "nrs2": file}, combined 1D stellar spectra;
         "spline3d_files": (contnorm file, starsub file), outputs of compute_3dsplines_joint without subtract_comp;
         "companion_xy": dRA, dDec (arcsec) of the companion in this roll;
         "coords_filename" (one centroid file) or "coords_filename_filter" (one per exposure), as for the 3D splines.
     targetname : str
         Name of the star for the coordinates.
-    start_spectrum : function of the wavelength (micron)
-        Companion spectrum (MJy) subtracted at the first iteration, e.g. the result of a regular ADI
-        (companion_spectrum_function). It should cover all the wavelengths of the 3D splines: it is also used at the
-        next iterations outside of the extracted detector.
-    detector : str
-        Detector to extract, "nrs1" or "nrs2".
+    start_spectrum : dict {detector: (wavelengths, flux)}
+        Companion spectrum (micron, MJy) of the first iteration, for both detectors. It should cover the whole band: it is
+        kept at the edges, where no spectrum is extracted.
+    detectors : list of str
+        Detectors to extract. The spectrum of the other one stays the starting one.
     n_iter : int
-        Number of iterations. Check that the spectrum does not change anymore at the end.
+        Number of iterations (SDI: at least 10).
     suffix : str
-        Used in the names of the products: <suffix>_it<k>. The products of a previous run are overwritten.
+        Used in the names of the products: <suffix>_it<k>.
+    subtract_residuals : bool
+        ADI only: also subtract the residuals of the other roll (needs the same dithers).
     smooth_nodes : int or None
-        Number of nodes of the spline that smooths the residuals along the wavelengths (smooth_residual_rows).
-        None: not smoothed (adds the noise of the other roll).
+        Nodes of the splines that smooth these residuals along the wavelengths (smooth_residual_rows). None: not
+        smoothed, and their noise is added to the noise of the data.
     subtract_OWA : float
-        Radius (arcsec) around the companion of its model.
+        Radius (arcsec) of the companion model.
     x_vecs, y_vecs : dicts {label: 1d array} or None
         Grids (arcsec, sky) of the cubes of the last iteration. None: small grid around the companion, as for the other
         iterations (then without speckle spectra).
@@ -3648,172 +3483,227 @@ def iterative_adi_two_rolls(rolls, targetname, start_spectrum, detector="nrs2", 
 
     Returns
     -------
-    history : list of dict, one per iteration
-        "wv", "flux", "error": average of the two rolls (MJy); "fluxes", "errors": of each roll. Also saved in the
-        out_dir of the first roll, <suffix>_it<k>_both_rolls_<detector>_1dspectrum.fits.
+    spectra : dict {detector: dict}
+        "wv", "flux", "error" (last iteration, average of the rolls), "limit" (extrapolated flux, use this one) and
+        "iterations" (flux of all the iterations). Also saved in the out_dir of the first roll,
+        <suffix>_<detector>_1dspectrum.fits.
     """
     labels = list(rolls)
-    other = {labels[0]: labels[1], labels[1]: labels[0]}
-    dithers = [[os.path.basename(f).split("_")[2] for f in rolls[label]["cal_files"][detector]] for label in labels]
-    if dithers[0] != dithers[1]:
-        raise ValueError("The two rolls do not have the same dithers.")
-    n_first = {}  # index of the first file of the extracted detector in the list of all the files
+    if len(labels) not in (1, 2) or (subtract_residuals and len(labels) != 2):
+        raise ValueError("rolls: two rolls for ADI, one for SDI (without subtract_residuals).")
+    reference = dict(zip(labels, labels[::-1]))  # roll whose 3D spline models the star (SDI: the same)
+    if subtract_residuals:
+        for det in detectors:
+            dithers = [[os.path.basename(f).split("_")[2] for f in rolls[label]["cal_files"][det]] for label in labels]
+            if dithers[0] != dithers[1]:
+                raise ValueError("The two rolls do not have the same dithers.")
 
-    # --- once: everything that does not depend on the companion spectrum
-    start_time = time.time()
-    prepared = {}
+    ##### Once: 3D spline, stamps that contain the companion model, and their limits in the scaled coordinates of the nodes
+    fits_3d = {}
     for label, roll in rolls.items():
         os.makedirs(roll["out_dir"], exist_ok=True)
-        detectors = [d for d in ("nrs1", "nrs2") if d in roll["cal_files"]]
-        n_first[label] = sum(len(roll["cal_files"][d]) for d in detectors[:detectors.index(detector)])
-        prepared[label] = {"companion": companion_pixels(roll, roll["companion_xy"], targetname, subtract_OWA,
-                                                         slice_distortion, use_breadspsf, detectors),
-                           "masks": rejected_pixel_masks(roll["cal_files"][detector], roll["spline3d_files"][1])}
-        print(f"{label}: {len(prepared[label]['companion']['spline3d'].stamp_subset)} stamps around the companion, "
-              f"{prepared[label]['companion']['psf'].size} pixels, {time.time() - start_time:.0f} s", flush=True)
-    for label, roll in rolls.items():
-        ref = other[label]
-        # pixels of this roll in the stamps around the companion of the other roll
-        spline3d, wv_ref = prepared[ref]["companion"]["spline3d"], prepared[ref]["companion"]["wv_ref"]
-        with fits.open(rolls[ref]["spline3d_files"][0]) as hdulist:
+        contnorm_filename, starsub_filename = roll["spline3d_files"]
+        with fits.open(contnorm_filename) as hdulist:
             star_func = interp1d(hdulist["WAVE"].data, hdulist["COM_FLUXES"].data, bounds_error=False, fill_value=1)
-        near = []
-        for dataobj in _prepare_roll(roll, [detector], targetname, slice_distortion):
-            ifux, ifuy = dataobj.get_ifu_coords()
-            x, y = ifux * wv_ref / dataobj.wavelengths, ifuy * wv_ref / dataobj.wavelengths
-            index = np.flatnonzero(_pixels_in_stamps(spline3d, spline3d.stamp_subset, x, y))
-            wavelengths = dataobj.wavelengths.reshape(-1)[index]
-            near.append((index, ifux.reshape(-1)[index], ifuy.reshape(-1)[index], wavelengths, star_func(wavelengths)))
-        prepared[label]["near_other_companion"] = near
-        # residuals of this roll (used to correct the other one)
-        with fits.open(roll["spline3d_files"][0]) as hdulist:
-            star_func = interp1d(hdulist["WAVE"].data, hdulist["COM_FLUXES"].data, bounds_error=False, fill_value=1)
-        exposures = []
-        companion = prepared[label]["companion"]
-        smooth_filename, saved_smooth = None, None
-        if smooth_nodes is not None:
-            smooth_filename = os.path.join(roll["utils_dir"], os.path.basename(roll["spline3d_files"][1]).replace(
-                ".fits", f"_smoothed_residuals_{detector}_{smooth_nodes}nodes.npy"))
-            if os.path.exists(smooth_filename):
-                print(f"Loading {smooth_filename}", flush=True)
-                saved_smooth = np.load(smooth_filename, mmap_mode="r")
-        with fits.open(roll["spline3d_files"][1], memmap=True) as hdulist, Pool(numthreads) as mypool:
-            file_ids = _starsub_file_ids(hdulist["BREADS"].header)
-            for k, dataobj in enumerate(_prepare_roll({**roll, "coords_filename": None, "coords_filename_filter": None},
-                                                 [detector], targetname, False)):
-                n_rows = dataobj.data.shape[0]
-                first_row = file_ids[os.path.basename(roll["cal_files"][detector][k])] * n_rows
-                residual, star, bad = [np.array(hdulist[name].data[first_row:first_row + n_rows], dtype=float)
-                                       for name in ("IM_SUB", "STARMODEL", "BADPIX")]
-                valid = np.isfinite(residual * star * bad) & np.isfinite(dataobj.noise)
-                residual[~valid] = np.nan
-                exposure = {"residual": residual, "noise": np.where(valid, dataobj.noise, 0)}
-                if smooth_nodes is not None:
-                    nodes = Spline1D(np.linspace(np.nanmin(dataobj.wavelengths), np.nanmax(dataobj.wavelengths),
-                                                 smooth_nodes), basis="catmull_rom")
-                    features = star_func(dataobj.wavelengths)
-                    if saved_smooth is not None:
-                        exposure["smooth"] = np.array(saved_smooth[k], dtype=float)
-                    else:
-                        exposure["smooth"] = smooth_residual_rows(residual, dataobj.wavelengths, dataobj.noise, bad,
-                                                                  star, stellar_features=features, nodes=nodes,
-                                                                  mppool=mypool)
-                    pixel = companion["pixel"][companion["file_index"] == n_first[label] + k]
-                    rows = np.unique(pixel // dataobj.data.shape[1])
-                    exposure.update(rows=rows, row_inputs=[a[rows] for a in (dataobj.wavelengths, dataobj.noise, bad,
-                                                                             star, features)], nodes=nodes)
-                exposures.append(exposure)
-        prepared[label]["exposures"] = exposures
-        if smooth_filename is not None and saved_smooth is None:
-            np.save(smooth_filename[:-4] + ".tmp.npy", np.array([e["smooth"] for e in exposures], dtype=np.float32))
-            os.replace(smooth_filename[:-4] + ".tmp.npy", smooth_filename)
-        print(f"{label}: residuals ready, {time.time() - start_time:.0f} s", flush=True)
-    print(f"prepared in {(time.time() - start_time) / 60:.1f} min", flush=True)
+            _, reg_std_map = contnorm_prior_3dspline(hdulist["SPLINE_PARAS0"].data, hdulist["BREADS"].header["3DSPLNFL"])
+        with fits.open(starsub_filename) as hdulist:
+            spline3d = Spline3D.from_hdulist(hdulist)
+            wv_ref = hdulist["BREADS"].header["WV_REF"]
+            file_ids = {value: int(key[4:]) for key, value in hdulist["BREADS"].header.items()
+                        if key.startswith("FILE") and key[4:].isdigit()}
+        header = fits.getheader(roll["cal_files"][detectors[0]][0], 1)
+        x, y = rotate_coordinates(*[np.array([c]) for c in roll["companion_xy"]],
+                                  -(header["ROLL_REF"] + header["V3I_YANG"]), flipx=False)
+        scales = wv_ref / np.array([np.min(spline3d.wv_nodes), np.max(spline3d.wv_nodes)])
+        (x0, x1), (y0, y1) = [(np.min((c[0] - subtract_OWA) * scales), np.max((c[0] + subtract_OWA) * scales))
+                              for c in (x, y)]
+        xn, yn = spline3d.x_nodes, spline3d.y_nodes
+        stamps = [(k0, k1, k2, k3, l0, l1, l2, l3, m0, m1) for k0, k1, k2, k3, l0, l1, l2, l3, m0, m1 in spline3d.stamps()
+                  if xn[k3] > x0 and xn[k0] < x1 and yn[l3] > y0 and yn[l0] < y1]
+        limits = (min(xn[s[0]] for s in stamps), max(xn[s[3]] for s in stamps),
+                  min(yn[s[4]] for s in stamps), max(yn[s[7]] for s in stamps))
+        fits_3d[label] = dict(star_func=star_func, reg_std_map=reg_std_map, spline3d=spline3d, wv_ref=wv_ref,
+                              file_ids=file_ids, stamps=stamps, limits=limits)
 
-    # --- iterations
-    spectrum_func, history = start_spectrum, []
+    ##### Once: pixels of each roll around its companion (to fit it) and around the one of the reference roll (to correct
+    ##### the star model), and residuals. Each pixel is known by its file (detector, dither) and its index in the image.
+    own, near_reference, residuals = {}, {}, {}
+    for label, roll in rolls.items():
+        own[label], near_reference[label] = [], []
+        with fits.open(roll["spline3d_files"][1], memmap=True) as hdulist:
+            for det in ("nrs1", "nrs2"):
+                dataobjs = _prepare_cal_dataobj_list(roll["cal_files"][det], roll["utils_dir"], targetname,
+                                                     roll["contnorm"][det], coords_filename=roll.get("coords_filename"),
+                                                     coords_filename_filter=roll.get("coords_filename_filter"),
+                                                     slice_distortion=slice_distortion)
+                for dither, dataobj in enumerate(dataobjs):
+                    if roll.get("coords_filename") is not None:
+                        dataobj.apply_coords_offset(coords_filename=roll["coords_filename"])
+                    ifux, ifuy = dataobj.get_ifu_coords()
+                    wavelengths, shape = dataobj.wavelengths, dataobj.data.shape
+                    first_row = fits_3d[label]["file_ids"][os.path.basename(roll["cal_files"][det][dither])] * shape[0]
+                    rows = slice(first_row, first_row + shape[0])
+                    bad_pixels = np.array(hdulist["BADPIX"].data[rows], dtype=float)
+                    psf = np.nan_to_num(project_psf_model(dataobj, mode="breadspsf", centroid=list(roll["companion_xy"]),
+                                                          OWA=subtract_OWA, use_breadspsf=use_breadspsf))
+                    for which, pixel_list in ((label, own[label]), (reference[label], near_reference[label])):
+                        x0, x1, y0, y1 = fits_3d[which]["limits"]
+                        with np.errstate(invalid="ignore"):
+                            scale = fits_3d[which]["wv_ref"] / wavelengths
+                            index = np.flatnonzero((ifux * scale > x0) & (ifux * scale < x1) &
+                                                   (ifuy * scale > y0) & (ifuy * scale < y1))
+                        pixels = {key: image.reshape(-1)[index].astype(float) for key, image in (
+                            ("wavelengths", wavelengths), ("ifux", ifux), ("ifuy", ifuy), ("noise", dataobj.noise),
+                            ("bad_pixels", bad_pixels), ("psf", psf))}
+                        pixels["star"] = fits_3d[which]["star_func"](pixels["wavelengths"])
+                        pixel_list.append(((det, dither), index, pixels))
+                    if subtract_residuals and det in detectors:
+                        residual, star_model = [np.array(hdulist[name].data[rows], dtype=float)
+                                                for name in ("IM_SUB", "STARMODEL")]
+                        residual[~np.isfinite(residual * star_model * bad_pixels * dataobj.noise)] = np.nan
+                        residuals[label, det, dither] = dict(
+                            residual=residual, noise=dataobj.noise, wavelengths=wavelengths, bad_pixels=bad_pixels,
+                            star_model=star_model, stellar_features=fits_3d[label]["star_func"](wavelengths))
+
+    ##### Iterations
+    spectra = {det: (np.array(wv), np.array(flux)) for det, (wv, flux) in start_spectrum.items()}
+    iterations, errors, wvs = {det: [] for det in detectors}, {}, {}
     for iteration in range(1, n_iter + 1):
         start_time = time.time()
         name = f"{suffix}_it{iteration}"
-        maps_of_ref, companion_files = {}, {}
-        for label, roll in rolls.items():
-            companion = prepared[label]["companion"]
-            companion_files[label] = os.path.join(roll["out_dir"], f"{name}_{label}_companion_3dspline.fits")
-            left_in_residual = fit_companion_3dspline(companion, spectrum_func, companion_files[label], numthreads)
-            maps = []
-            for k, exposure in enumerate(prepared[label]["exposures"]):
-                here = companion["file_index"] == n_first[label] + k
-                residual = exposure["residual"].copy()
-                residual.reshape(-1)[companion["pixel"][here]] -= np.nan_to_num(left_in_residual[here])
-                if smooth_nodes is not None:
-                    rows, (wavelengths, noise, bad, star, features) = exposure["rows"], exposure["row_inputs"]
-                    smooth = exposure["smooth"].copy()
-                    if rows.size:
-                        smooth[rows] = smooth_residual_rows(residual[rows], wavelengths, noise, bad, star,
-                                                            stellar_features=features, nodes=exposure["nodes"])
-                    residual = smooth
-                maps.append(residual)
-            maps_of_ref[label] = maps
-        fluxes, errors = [], []
-        for label, roll in rolls.items():
-            ref = other[label]
-            maps = []
-            near = prepared[label]["near_other_companion"]
-            absorbed = evaluate_3dspline(*[np.concatenate([n[i] for n in near])[None, :] for i in (1, 2, 3)],
-                                         companion_files[ref],
-                                         stellar_features=np.concatenate([n[4] for n in near])[None, :],
-                                         max_cores=numthreads)[0][0]
-            start = 0
-            for k, (index, *_) in enumerate(near):
-                subtract_map = maps_of_ref[ref][k] + prepared[label]["masks"][k]
-                # star model of the other roll = its 3D spline - what this spline had absorbed of its companion
-                subtract_map.reshape(-1)[index] -= np.nan_to_num(absorbed[start:start + index.size])
-                start += index.size
-                maps.append(subtract_map)
-            noise_maps = None
-            if smooth_nodes is None:
-                noise_maps = [exposure["noise"] for exposure in prepared[ref]["exposures"]]
-            xy = roll["companion_xy"]
-            full = iteration == n_iter and x_vecs is not None
-            x_vec = x_vecs[label] if full else xy[0] + 0.05 * np.arange(-1, 2)
-            y_vec = y_vecs[label] if full else xy[1] + 0.05 * np.arange(-1, 2)
-            splitname = os.path.basename(roll["cal_files"][detector][0]).split("_")
-            grating = fits.getheader(roll["cal_files"][detector][0])["GRATING"].strip()
-            stem = os.path.join(roll["out_dir"], f"{splitname[0]}_{splitname[1]}_{detector}_{grating}_{name}")
-            with Pool(numthreads) as mypool:
-                cube_extraction(roll["cal_files"][detector], roll["utils_dir"], roll["out_dir"],
-                                roll["contnorm"][detector], mode="ASDI", suffix=name, x_vec=x_vec, y_vec=y_vec,
-                                coords_filename=roll.get("coords_filename"),
-                                coords_filename_filter=roll.get("coords_filename_filter"), aper_radius=aper_radius,
-                                ASDI_contnorm_3dspline_filename=rolls[ref]["spline3d_files"][0],
-                                ASDI_starsub_3dspline_filename=rolls[ref]["spline3d_files"][1], mppool=mypool,
-                                targetname=targetname, use_stpsf=False, use_breadspsf=use_breadspsf, overwrite=True,
-                                load_pickle=False, save_pickle=False, slice_distortion=slice_distortion,
-                                subtract_maps=maps, subtract_maps_noise=noise_maps,
-                                only_rows_near_grid=not full)
-            extract_spectrum(stem + "_cube.fits", stem + "_1dspectrum.fits", tuple(xy), extract_speckles=full)
-            with fits.open(stem + "_1dspectrum.fits") as hdulist:
-                wv = hdulist["WAVE"].data.copy()
-                fluxes.append(hdulist["FLUX_MJy"].data.copy())
-                errors.append(hdulist["ERR_MJy"].data.copy())
-        flux, error = average_spectra(fluxes, errors)
-        previous = spectrum_func(wv)
-        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {name}: {(time.time() - start_time) / 60:.1f} min; companion: "
-              f"median flux {np.nanmedian(flux) * 1e12:.2f} uJy (subtracted: {np.nanmedian(previous) * 1e12:.2f}), rms "
-              f"change {np.sqrt(np.nanmean((flux - previous) ** 2)) * 1e12:.2f} uJy", flush=True)
-        hdulist = fits.HDUList([fits.PrimaryHDU()] + [fits.ImageHDU(np.array(a), name=n) for a, n in (
-            (wv, "WAVE"), (flux, "FLUX_MJy"), (error, "ERR_MJy"), (fluxes, "FLUX_ROLLS"), (errors, "ERR_ROLLS"),
-            (previous, "SUBTRACTED"))])
-        hdulist[0].header["ROLL0"], hdulist[0].header["ROLL1"] = labels
-        hdulist.writeto(os.path.join(rolls[labels[0]]["out_dir"], f"{name}_both_rolls_{detector}_1dspectrum.fits"),
-                        overwrite=True)
-        history.append(dict(wv=wv, flux=flux, error=error, fluxes=fluxes, errors=errors))
-        good = np.isfinite(flux)
+        full = iteration == n_iter and x_vecs is not None  # full image for the last one
 
-        def spectrum_func(w, wv=wv[good], flux=flux[good]):
-            # extracted spectrum on its detector, start spectrum elsewhere
-            return np.where((w >= wv[0]) & (w <= wv[-1]), np.interp(w, wv, flux), start_spectrum(w))
-    return history
+        # 1. what the 3D spline of each roll absorbed of its companion; the rest is in its residuals
+        companion_files = {}
+        for label, roll in rolls.items():
+            pixels = {key: np.concatenate([p[2][key] for p in own[label]]) for key in own[label][0][2]}
+            companion = np.zeros(pixels["psf"].shape)
+            for wv, flux in spectra.values():
+                good = np.isfinite(flux)
+                inside = (pixels["wavelengths"] >= wv[good][0]) & (pixels["wavelengths"] <= wv[good][-1])
+                companion[inside] = (pixels["psf"] * np.interp(pixels["wavelengths"], wv[good], flux[good]))[inside]
+            companion_files[label] = os.path.join(roll["out_dir"], f"{name}_{label}_companion_3dspline.fits")
+            fit = fits_3d[label]
+            absorbed = fit_companion_3dspline(pixels, fit["stamps"], fit["spline3d"], fit["reg_std_map"], fit["wv_ref"],
+                                              companion, companion_files[label], max_cores=numthreads)
+            if subtract_residuals:
+                left = np.split(np.nan_to_num(companion - absorbed), np.cumsum([p[1].size for p in own[label]])[:-1])
+                for ((det, dither), index, _), companion_left in zip(own[label], left):
+                    if det not in detectors:
+                        continue
+                    r = residuals[label, det, dither]
+                    clean = r["residual"].copy()
+                    clean.reshape(-1)[index] -= companion_left
+                    if smooth_nodes is None:
+                        r["map"] = clean
+                        continue
+                    # the first time, all the rows; then only those with the companion
+                    changed = np.unique(index // clean.shape[1]) if "map" in r else np.arange(clean.shape[0])
+                    nodes = Spline1D(np.linspace(np.nanmin(r["wavelengths"]), np.nanmax(r["wavelengths"]), smooth_nodes),
+                                     basis="catmull_rom")
+                    r.setdefault("map", np.full(clean.shape, np.nan))
+                    if changed.size > 0:
+                        with Pool(numthreads) as mypool:
+                            r["map"][changed] = smooth_residual_rows(
+                                clean[changed], *[r[key][changed] for key in ("wavelengths", "noise", "bad_pixels",
+                                                                              "star_model", "stellar_features")],
+                                nodes=nodes, mppool=mypool)
+
+        # 2. star subtraction and extraction in each roll
+        new = {det: ([], []) for det in detectors}
+        for label, roll in rolls.items():
+            ref = reference[label]
+            pixels = {key: np.concatenate([p[2][key] for p in near_reference[label]]) for key in near_reference[label][0][2]}
+            absorbed = evaluate_3dspline(pixels["ifux"][None, :], pixels["ifuy"][None, :], pixels["wavelengths"][None, :],
+                                         companion_files[ref], stellar_features=pixels["star"][None, :],
+                                         max_cores=numthreads)[0][0]
+            absorbed = np.split(np.nan_to_num(absorbed), np.cumsum([p[1].size for p in near_reference[label]])[:-1])
+            for det in detectors:
+                maps = []  # subtracted in addition to the 3D spline of the reference
+                for ((pixel_det, dither), index, _), correction in zip(near_reference[label], absorbed):
+                    if pixel_det == det:
+                        shape = fits.getdata(roll["cal_files"][det][dither], "SCI").shape
+                        subtract_map = (residuals[ref, det, dither]["map"].copy() if subtract_residuals
+                                        else np.zeros(shape))
+                        subtract_map.reshape(-1)[index] -= correction
+                        maps.append(subtract_map)
+                noise_maps = None
+                if subtract_residuals and smooth_nodes is None:
+                    noise_maps = [np.where(np.isfinite(residuals[ref, det, k]["residual"]), residuals[ref, det, k]["noise"], 0)
+                                  for k in range(len(maps))]
+                xy = roll["companion_xy"]
+                x_vec, y_vec = (x_vecs[label], y_vecs[label]) if full else [c + 0.05 * np.arange(-1, 2) for c in xy]
+                program, sequence = os.path.basename(roll["cal_files"][det][0]).split("_")[:2]
+                grating = fits.getheader(roll["cal_files"][det][0])["GRATING"].strip()
+                stem = os.path.join(roll["out_dir"], f"{program}_{sequence}_{det}_{grating}_{name}")
+                with Pool(numthreads) as mypool:
+                    cube_extraction(roll["cal_files"][det], roll["utils_dir"], roll["out_dir"], roll["contnorm"][det],
+                                    mode="ASDI", suffix=name, x_vec=x_vec, y_vec=y_vec, aper_radius=aper_radius,
+                                    coords_filename=roll.get("coords_filename"),
+                                    coords_filename_filter=roll.get("coords_filename_filter"),
+                                    ASDI_contnorm_3dspline_filename=rolls[ref]["spline3d_files"][0],
+                                    ASDI_starsub_3dspline_filename=rolls[ref]["spline3d_files"][1], mppool=mypool,
+                                    targetname=targetname, use_stpsf=False, use_breadspsf=use_breadspsf, overwrite=True,
+                                    load_pickle=False, save_pickle=False, slice_distortion=slice_distortion,
+                                    subtract_maps=maps, subtract_maps_noise=noise_maps, only_rows_near_grid=not full,
+                                    starsub_3dspline_filename=roll["spline3d_files"][1])
+                extract_spectrum(stem + "_cube.fits", stem + "_1dspectrum.fits", tuple(xy), extract_speckles=full)
+                with fits.open(stem + "_1dspectrum.fits") as hdulist:
+                    new[det][0].append(hdulist["FLUX_MJy"].data.astype(float))
+                    new[det][1].append(hdulist["ERR_MJy"].data.astype(float))
+                    wvs[det] = hdulist["WAVE"].data.astype(float)
+                if label != labels[-1]:
+                    continue
+                # average of the rolls
+                flux, error = np.array(new[det][0]), np.array(new[det][1])
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    weights = np.where(np.isfinite(flux) & (error > 0), 1 / error ** 2, 0)
+                    flux = np.where(weights.sum(0) > 0, np.sum(weights * np.nan_to_num(flux), 0) / weights.sum(0), np.nan)
+                    errors[det] = np.where(weights.sum(0) > 0, 1 / np.sqrt(weights.sum(0)), np.nan)
+                iterations[det].append(flux)
+        # change of the spectrum in this iteration
+        changes = []
+        for det in detectors:
+            previous_wv, previous = spectra[det]
+            good = np.isfinite(previous)
+            difference = iterations[det][-1] - np.interp(wvs[det], previous_wv[good], previous[good])
+            changes.append(f"{det} {1e12 * np.sqrt(np.nanmean(difference ** 2)):.2f}")
+            # the spectrum is not extracted at the very edges of the band, where the data still contain the companion: the
+            # starting spectrum is kept there
+            good = np.isfinite(iterations[det][-1])
+            edges = (wvs[det] < wvs[det][good][0]) | (wvs[det] > wvs[det][good][-1])
+            start_wv, start_flux = start_spectrum[det]
+            start_good = np.isfinite(start_flux)
+            start_values = np.interp(wvs[det], start_wv[start_good], start_flux[start_good], left=np.nan, right=np.nan)
+            spectra[det] = (wvs[det], np.where(edges, start_values, iterations[det][-1]))
+        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {name}: {(time.time() - start_time) / 60:.1f} min; rms change of "
+              f"the companion spectrum (uJy): {', '.join(changes)}", flush=True)
+
+    ##### Limit of the iterations: weighted sum of the last ones (weights that sum to 1) that minimizes their combined
+    ##### change. The last iteration is not used if it is a full image (its grid is not exactly on the companion).
+    last = n_iter - 1 if x_vecs is not None else n_iter
+    stacked = np.array([np.concatenate([iterations[det][k] for det in detectors]) for k in range(last)])
+    good = np.isfinite(stacked).all(axis=0)
+    limit = stacked[-1].copy()
+    if last >= 4:
+        steps = np.diff(stacked[:, good], axis=0)[-min(last - 1, 6):]
+        products = np.dot(steps, steps.T)
+        products += 1e-10 * np.trace(products) * np.eye(len(steps))
+        weights = np.linalg.solve(products, np.ones(len(steps)))
+        limit[good] = np.dot(weights / weights.sum(), stacked[-len(steps):, good])
+    limits = np.split(limit, np.cumsum([wvs[det].size for det in detectors])[:-1])
+
+    results = {}
+    grating = fits.getheader(rolls[labels[0]]["cal_files"][detectors[0]][0])["GRATING"].strip()
+    for det, limit in zip(detectors, limits):
+        results[det] = dict(wv=wvs[det], flux=iterations[det][-1], error=errors[det], limit=limit,
+                            iterations=np.array(iterations[det]))
+        hdulist = fits.HDUList([fits.PrimaryHDU()] + [fits.ImageHDU(results[det][key], name=hdu_name) for key, hdu_name in (
+            ("wv", "WAVE"), ("flux", "FLUX_MJy"), ("error", "ERR_MJy"), ("limit", "LIMIT_MJy"), ("iterations", "ITERATIONS"))])
+        hdulist[0].header["GRATING"], hdulist[0].header["N_ITER"] = grating, n_iter
+        hdulist[0].header["RESSUB"] = (subtract_residuals, "residuals of the other roll subtracted")
+        hdulist.writeto(os.path.join(rolls[labels[0]]["out_dir"], f"{suffix}_{det}_1dspectrum.fits"), overwrite=True)
+    return results
 
 
 def _nanmedian_chunk_task(paras):

@@ -35,7 +35,7 @@ from breads.utils import broaden, rotate_coordinates, find_closest_leftnright_el
 from breads.utils import get_spline_model
 from breads.utils import get_breads_commit
 from breads.jwst_tools.plotting import save_cube_as_gif,point_cloud_interpolator_2d
-from breads.jwst_tools.splines import fit_3dspline,normalize_rows,evaluate_3dspline_pointcloud,save_3dspline_model_gif,radial_prior_3dspline,plot_3dspline_residuals_vs_flux
+from breads.jwst_tools.splines import fit_3dspline,normalize_rows,evaluate_3dspline_pointcloud,save_3dspline_model_gif,radial_prior_3dspline,plot_3dspline_residuals_vs_flux, contnorm_prior_3dspline
 from breads.jwst_tools.spline1d import Spline1D
 from breads.jwst_tools.spline3d import Spline3D
 from breads.jwst_tools.spectra import combine_spectrum
@@ -1932,12 +1932,7 @@ class JWST_IFUs(ABC):
                 good = np.isfinite(self.bad_pixels) & np.isfinite(scaled_data) & np.isfinite(scaled_noise) & (scaled_noise > 0)
                 faint = scaled_data[good] < np.nanpercentile(scaled_data[good], 100 * faint_fraction)
                 contnorm_noise_floor = float(np.nanmedian(scaled_noise[good][faint]))
-            floor = prior_nsigma * contnorm_noise_floor
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)   # all-NaN parameters (not fitted in any stamp)
-                reg_mean_map_init = np.nanmedian(spline_paras0, axis=(0, 1))
-            reg_mean_map_init[~np.isfinite(reg_mean_map_init)] = 0
-            reg_std_map_init = np.maximum(np.abs(reg_mean_map_init), floor)
+            reg_mean_map_init, reg_std_map_init = contnorm_prior_3dspline(spline_paras0, contnorm_noise_floor, prior_nsigma)
             self.breads_header["3DSPLNFL"] = (contnorm_noise_floor, "3D spline prior: noise floor")
         else:
             raise ValueError(f"Unknown prior3d '{prior3d}'. Use None or 'contnorm'.")
