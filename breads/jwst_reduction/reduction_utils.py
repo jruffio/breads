@@ -2649,6 +2649,7 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                     mask_charge_transfer_radius=None, ra_dec_point_sources=None,
                     aper_radius=0.15,
                     RDI_IWA=None, RDI_OWA=None, RDI_ann_width=0.5, RDI_use_stpsf=False, RDI_use_breadspsf=True,
+                    RDI_ifu_x_min=None, RDI_ifu_x_max=None, RDI_ifu_y_min=None, RDI_ifu_y_max=None,
                     ASDI_contnorm_3dspline_filename=None, ASDI_starsub_3dspline_filename=None,
                     mppool=None,
                     overwrite=False,
@@ -2674,6 +2675,10 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
     # $BREADS_DATA/NIRSpec_slice_distortion), a file name, or a dict {detector: file name}. Applied to the coordinates
     # of each cal file after its preprocessing and before the centroid correction, as in compute_snr_grid: use the
     # same setting as for the fit of the centroids (coords_filename / coords_filename_filter).
+    # RDI_ifu_x_min, RDI_ifu_x_max, RDI_ifu_y_min, RDI_ifu_y_max: box (arcsec from the star, IFU coordinates) of the pixels
+    # used in the fit of the reference PSF, in addition to RDI_IWA and RDI_OWA, as in fitpsf. None (default): no limit.
+    # Use it to leave out the edges of the field of the reference star: its 3D spline is not reliable there, and a few
+    # extreme values can bias the brightness and the centroid.
     # - modes:
     # 	- raw
     # 	- 1dspline
@@ -2828,6 +2833,8 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                                                                            use_breadspsf=RDI_use_breadspsf,
                                                                            IWA=RDI_IWA, OWA=RDI_OWA,
                                                                            ann_width=RDI_ann_width, padding=0.05,
+                                                                           ifu_x_min=RDI_ifu_x_min, ifu_x_max=RDI_ifu_x_max,
+                                                                           ifu_y_min=RDI_ifu_y_min, ifu_y_max=RDI_ifu_y_max,
                                                                            out_filename=rdi_filename_perframe,
                                                                            overwrite=overwrite, mppool=mppool,
                                                                            debug_wv_range=None,  # [4.5,4.51]
@@ -3444,8 +3451,9 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
          "ASDI", extract_spectrum), then averaged over the rolls (weights: pipeline errors).
     The 3D splines of the star are never fitted again. The pixels that they rejected as bad are not used.
 
-    The iterations are linear, so their limit is extrapolated from the last ones (reduced rank extrapolation). This
-    matters for SDI, which converges slowly: 10 iterations are not enough, but their extrapolation is.
+    SDI converges slowly: 10 iterations are not enough. The iterations are linear, so the limit of the first n_iter - 1 is
+    extrapolated (reduced rank extrapolation) and used as the companion model of the last one. The spectrum returned is
+    the one extracted in this last iteration. It should be the same as its model, and a warning is raised if it is not.
 
     Parameters
     ----------
@@ -3465,7 +3473,8 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
     detectors : list of str
         Detectors to extract. The spectrum of the other one stays the starting one.
     n_iter : int
-        Number of iterations (SDI: at least 10).
+        Number of iterations, with the last one (SDI: at least 10). The limit is extrapolated if n_iter >= 5; below, the
+        last iteration is like the others. n_iter=1: one iteration with start_spectrum as the companion model.
     suffix : str
         Used in the names of the products: <suffix>_it<k>.
     subtract_residuals : bool
@@ -3484,7 +3493,7 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
     Returns
     -------
     spectra : dict {detector: dict}
-        "wv", "flux", "error" (last iteration, average of the rolls), "limit" (extrapolated flux, use this one) and
+        "wv", "flux", "error" (last iteration, average of the rolls), "model" (companion model of the last iteration) and
         "iterations" (flux of all the iterations). Also saved in the out_dir of the first roll,
         <suffix>_<detector>_1dspectrum.fits.
     """
@@ -3572,6 +3581,21 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
         start_time = time.time()
         name = f"{suffix}_it{iteration}"
         full = iteration == n_iter and x_vecs is not None  # full image for the last one
+
+        # last iteration: the companion model is the limit of the previous ones, i.e. their weighted sum (weights that sum
+        # to 1) that minimizes the combined change between iterations
+        if iteration == n_iter and n_iter >= 5:
+            stacked = np.array([np.concatenate([iterations[det][k] for det in detectors]) for k in range(n_iter - 1)])
+            good = np.isfinite(stacked).all(axis=0)
+            steps = np.diff(stacked[:, good], axis=0)[-6:]
+            products = np.dot(steps, steps.T)
+            products += 1e-10 * np.trace(products) * np.eye(len(steps))
+            weights = np.linalg.solve(products, np.ones(len(steps)))
+            limit = np.concatenate([spectra[det][1] for det in detectors])
+            limit[good] = np.dot(weights / weights.sum(), stacked[-len(steps):, good])
+            for det, values in zip(detectors, np.split(limit, np.cumsum([wvs[det].size for det in detectors])[:-1])):
+                spectra[det] = (wvs[det], values)
+        model = dict(spectra)
 
         # 1. what the 3D spline of each roll absorbed of its companion; the rest is in its residuals
         companion_files = {}
@@ -3668,6 +3692,9 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
             good = np.isfinite(previous)
             difference = iterations[det][-1] - np.interp(wvs[det], previous_wv[good], previous[good])
             changes.append(f"{det} {1e12 * np.sqrt(np.nanmean(difference ** 2)):.2f}")
+            if iteration == n_iter and np.sqrt(np.nanmean(difference ** 2)) > 0.1 * np.nanmedian(errors[det]):
+                warnings.warn(f"{name} {det}: not converged, the last spectrum differs from its companion model by more "
+                              f"than 10% of the errors. Use more iterations.")
             # the spectrum is not extracted at the very edges of the band, where the data still contain the companion: the
             # starting spectrum is kept there
             good = np.isfinite(iterations[det][-1])
@@ -3679,27 +3706,16 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {name}: {(time.time() - start_time) / 60:.1f} min; rms change of "
               f"the companion spectrum (uJy): {', '.join(changes)}", flush=True)
 
-    ##### Limit of the iterations: weighted sum of the last ones (weights that sum to 1) that minimizes their combined
-    ##### change. The last iteration is not used if it is a full image (its grid is not exactly on the companion).
-    last = n_iter - 1 if x_vecs is not None else n_iter
-    stacked = np.array([np.concatenate([iterations[det][k] for det in detectors]) for k in range(last)])
-    good = np.isfinite(stacked).all(axis=0)
-    limit = stacked[-1].copy()
-    if last >= 4:
-        steps = np.diff(stacked[:, good], axis=0)[-min(last - 1, 6):]
-        products = np.dot(steps, steps.T)
-        products += 1e-10 * np.trace(products) * np.eye(len(steps))
-        weights = np.linalg.solve(products, np.ones(len(steps)))
-        limit[good] = np.dot(weights / weights.sum(), stacked[-len(steps):, good])
-    limits = np.split(limit, np.cumsum([wvs[det].size for det in detectors])[:-1])
-
     results = {}
     grating = fits.getheader(rolls[labels[0]]["cal_files"][detectors[0]][0])["GRATING"].strip()
-    for det, limit in zip(detectors, limits):
-        results[det] = dict(wv=wvs[det], flux=iterations[det][-1], error=errors[det], limit=limit,
+    for det in detectors:
+        model_wv, model_flux = model[det]
+        good = np.isfinite(model_flux)
+        results[det] = dict(wv=wvs[det], flux=iterations[det][-1], error=errors[det],
+                            model=np.interp(wvs[det], model_wv[good], model_flux[good], left=np.nan, right=np.nan),
                             iterations=np.array(iterations[det]))
         hdulist = fits.HDUList([fits.PrimaryHDU()] + [fits.ImageHDU(results[det][key], name=hdu_name) for key, hdu_name in (
-            ("wv", "WAVE"), ("flux", "FLUX_MJy"), ("error", "ERR_MJy"), ("limit", "LIMIT_MJy"), ("iterations", "ITERATIONS"))])
+            ("wv", "WAVE"), ("flux", "FLUX_MJy"), ("error", "ERR_MJy"), ("model", "MODEL_MJy"), ("iterations", "ITERATIONS"))])
         hdulist[0].header["GRATING"], hdulist[0].header["N_ITER"] = grating, n_iter
         hdulist[0].header["RESSUB"] = (subtract_residuals, "residuals of the other roll subtracted")
         hdulist.writeto(os.path.join(rolls[labels[0]]["out_dir"], f"{suffix}_{det}_1dspectrum.fits"), overwrite=True)
