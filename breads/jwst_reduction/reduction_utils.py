@@ -3430,7 +3430,8 @@ def fit_companion_3dspline(pixels, stamps, spline3d, reg_std_map, wv_ref, compan
 
 def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs2"), n_iter=10, suffix="ADI",
                       sdi=False, subtract_residuals=False, smooth_nodes=40, subtract_OWA=0.3, x_vecs=None, y_vecs=None,
-                      numthreads=1, slice_distortion=True, aper_radius=0.15, use_breadspsf=True):
+                      numthreads=1, slice_distortion=True, aper_radius=0.15, use_breadspsf=True,
+                      two_starts=None, tolerance=0.01):
     """
     Spectrum of a companion with ADI (two rolls) or SDI (one roll), with an iterative correction of the
     self-subtraction.
@@ -3451,9 +3452,15 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
          "ASDI", extract_spectrum), then averaged over the rolls (weights: pipeline errors).
     The 3D splines of the star are never fitted again. The pixels that they rejected as bad are not used.
 
-    SDI converges slowly: 10 iterations are not enough. The iterations are linear, so the limit of the first n_iter - 1 is
-    extrapolated (reduced rank extrapolation) and used as the companion model of the last one. The spectrum returned is
-    the one extracted in this last iteration. It should be the same as its model, and a warning is raised if it is not.
+    SDI converges slowly. The iterations are linear, so after 3 of them, the companion model of each new one is extrapolated
+    from the previous ones (reduced rank extrapolation): it only jumps ahead, and a real iteration always follows. The
+    spectrum returned is the one extracted in the last iteration, not an extrapolation.
+
+    How it converges: with P_i the companion spectrum of iteration i and D_i its difference with the solution,
+    D_i+1 = extract(3d_spline(PSF * D_i)). The spline cannot reproduce all of a point source, so D shrinks, but slowly where
+    it nearly can (smooth continuum in SDI). There, the change between iterations is tiny while D is still large, so a small
+    change does not mean that it has converged. two_starts is the safe check: the iterations are done from a too faint and
+    from a too bright spectrum, on both sides of the solution, until they agree.
 
     Parameters
     ----------
@@ -3473,8 +3480,8 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
     detectors : list of str
         Detectors to extract. The spectrum of the other one stays the starting one.
     n_iter : int
-        Number of iterations, with the last one (SDI: at least 10). The limit is extrapolated if n_iter >= 5; below, the
-        last iteration is like the others. n_iter=1: one iteration with start_spectrum as the companion model.
+        Number of iterations, with the last one (SDI: at least 10); the largest number with two_starts. n_iter=1: one
+        iteration with start_spectrum as the companion model.
     suffix : str
         Used in the names of the products: <suffix>_it<k>.
     sdi : bool
@@ -3492,12 +3499,21 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
         iterations (then without speckle spectra).
     numthreads, slice_distortion, aper_radius, use_breadspsf :
         As in cube_extraction and compute_3dsplines_joint.
+    two_starts : None or (float, float)
+        If not None, the iterations are done twice (twice the time), started from start_spectrum times these two factors,
+        too faint and too bright, e.g. (0, 2). They stop when the two spectra agree (tolerance), or after n_iter iterations.
+        The last iteration is then done once, with the average of the two as the companion model.
+    tolerance : float
+        two_starts only: the two spectra agree if the rms of their difference, over the wavelengths of each detector, is
+        less than tolerance x the rms of start_spectrum.
 
     Returns
     -------
     spectra : dict {detector: dict}
         "wv", "flux", "error" (last iteration, average of the rolls), "model" (companion model of the last iteration) and
-        "iterations" (flux of all the iterations). Also saved in the out_dir of the first roll,
+        "iterations" (flux of all the iterations). With two_starts, also "converged" (bool; if False, a warning is raised and
+        the flux still depends on the start), "start_difference" (too bright - too faint, at the last comparison),
+        "iterations_faint" and "iterations_bright"; "iterations" is then their average, and the last one. Also saved in the out_dir of the first roll,
         <suffix>_<detector>_1dspectrum.fits.
     """
     labels = list(rolls)
@@ -3505,6 +3521,8 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
         raise ValueError("rolls: two rolls for ADI or subtract_residuals, one or two for SDI.")
     other = dict(zip(labels, labels[::-1]))  # roll whose residuals are subtracted
     reference = dict(zip(labels, labels)) if sdi else other  # roll whose 3D spline models the star
+    if two_starts is not None and n_iter < 2:
+        raise ValueError("two_starts needs n_iter >= 2.")
     if subtract_residuals:
         for det in detectors:
             dithers = [[os.path.basename(f).split("_")[2] for f in rolls[label]["cal_files"][det]] for label in labels]
@@ -3578,149 +3596,198 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
                             residual=residual, noise=dataobj.noise, wavelengths=wavelengths, bad_pixels=bad_pixels,
                             star_model=star_model, stellar_features=fits_3d[label]["star_func"](wavelengths))
 
-    ##### Iterations
-    spectra = {det: (np.array(wv), np.array(flux)) for det, (wv, flux) in start_spectrum.items()}
-    iterations, errors, wvs = {det: [] for det in detectors}, {}, {}
-    for iteration in range(1, n_iter + 1):
-        start_time = time.time()
-        name = f"{suffix}_it{iteration}"
-        full = iteration == n_iter and x_vecs is not None  # full image for the last one
+    ##### Iterations. runs: {name: companion spectrum}, one run, or two that start too faint and too bright
+    start = {det: (np.array(wv), np.array(flux)) for det, (wv, flux) in start_spectrum.items()}
+    runs = {"": start}
+    if two_starts is not None:
+        if min(two_starts) >= 1 or max(two_starts) <= 1:
+            raise ValueError("two_starts: one factor below 1 (too faint) and one above 1 (too bright).")
+        # a detector that is not extracted keeps start_spectrum in both runs
+        runs = {run: {det: (wv, flux * factor if det in detectors else flux) for det, (wv, flux) in start.items()}
+                for run, factor in (("_faint", min(two_starts)), ("_bright", max(two_starts)))}
+    iterations, errors, wvs = {run: {det: [] for det in detectors} for run in runs}, {}, {}
+    history = {run: ([], []) for run in runs}  # companion models (in) and extracted spectra (out), detectors concatenated
+    iteration, converged = 0, False
+    while True:
+        iteration += 1
+        last = iteration == n_iter or converged
+        full = last and x_vecs is not None  # full image for the last one
 
-        # last iteration: the companion model is the limit of the previous ones, i.e. their weighted sum (weights that sum
-        # to 1) that minimizes the combined change between iterations
-        if iteration == n_iter and n_iter >= 5:
-            stacked = np.array([np.concatenate([iterations[det][k] for det in detectors]) for k in range(n_iter - 1)])
-            good = np.isfinite(stacked).all(axis=0)
-            steps = np.diff(stacked[:, good], axis=0)[-6:]
-            products = np.dot(steps, steps.T)
-            products += 1e-10 * np.trace(products) * np.eye(len(steps))
-            weights = np.linalg.solve(products, np.ones(len(steps)))
-            limit = np.concatenate([spectra[det][1] for det in detectors])
-            limit[good] = np.dot(weights / weights.sum(), stacked[-len(steps):, good])
-            for det, values in zip(detectors, np.split(limit, np.cumsum([wvs[det].size for det in detectors])[:-1])):
-                spectra[det] = (wvs[det], values)
-        model = dict(spectra)
+        if last and two_starts is not None:
+            # last iteration: once, from the average of the two runs
+            runs = {"": {det: (wv, (flux + runs["_bright"][det][1]) / 2) for det, (wv, flux) in runs["_faint"].items()}}
+            iterations[""] = {det: [] for det in detectors}
+        model = dict(runs.get("", {}))
 
-        # 1. what the 3D spline of each roll absorbed of its companion; the rest is in its residuals
-        companion_files = {}
-        for label, roll in rolls.items():
-            pixels = {key: np.concatenate([p[2][key] for p in own[label]]) for key in own[label][0][2]}
-            # one spectrum for both detectors, interpolated where nothing is extracted between them (the companion is there too)
-            wv, flux = [np.concatenate([spectrum[k] for spectrum in spectra.values()]) for k in range(2)]
-            order = np.argsort(wv)
-            order = order[np.isfinite(flux[order])]
-            companion = pixels["psf"] * np.interp(pixels["wavelengths"], wv[order], flux[order], left=0, right=0)
-            companion_files[label] = os.path.join(roll["out_dir"], f"{name}_{label}_companion_3dspline.fits")
-            fit = fits_3d[label]
-            absorbed = fit_companion_3dspline(pixels, fit["stamps"], fit["spline3d"], fit["reg_std_map"], fit["wv_ref"],
-                                              companion, companion_files[label], max_cores=numthreads)
-            if subtract_residuals:
-                left = np.split(np.nan_to_num(companion - absorbed), np.cumsum([p[1].size for p in own[label]])[:-1])
-                for ((det, dither), index, _), companion_left in zip(own[label], left):
-                    if det not in detectors:
+        for run, spectra in runs.items():
+            start_time = time.time()
+            name = f"{suffix}_it{iteration}{run}"
+
+            # 1. what the 3D spline of each roll absorbed of its companion; the rest is in its residuals
+            companion_files = {}
+            for label, roll in rolls.items():
+                pixels = {key: np.concatenate([p[2][key] for p in own[label]]) for key in own[label][0][2]}
+                # one spectrum for both detectors, interpolated where nothing is extracted between them (the companion is there too)
+                wv, flux = [np.concatenate([spectrum[k] for spectrum in spectra.values()]) for k in range(2)]
+                order = np.argsort(wv)
+                order = order[np.isfinite(flux[order])]
+                companion = pixels["psf"] * np.interp(pixels["wavelengths"], wv[order], flux[order], left=0, right=0)
+                companion_files[label] = os.path.join(roll["out_dir"], f"{name}_{label}_companion_3dspline.fits")
+                fit = fits_3d[label]
+                absorbed = fit_companion_3dspline(pixels, fit["stamps"], fit["spline3d"], fit["reg_std_map"], fit["wv_ref"],
+                                                  companion, companion_files[label], max_cores=numthreads)
+                if subtract_residuals:
+                    left = np.split(np.nan_to_num(companion - absorbed), np.cumsum([p[1].size for p in own[label]])[:-1])
+                    for ((det, dither), index, _), companion_left in zip(own[label], left):
+                        if det not in detectors:
+                            continue
+                        r = residuals[label, det, dither]
+                        clean = r["residual"].copy()
+                        clean.reshape(-1)[index] -= companion_left
+                        if smooth_nodes is None:
+                            r["map"] = clean
+                            continue
+                        # the first time, all the rows; then only those with the companion
+                        changed = np.unique(index // clean.shape[1]) if "map" in r else np.arange(clean.shape[0])
+                        nodes = Spline1D(np.linspace(np.nanmin(r["wavelengths"]), np.nanmax(r["wavelengths"]), smooth_nodes),
+                                         basis="catmull_rom")
+                        r.setdefault("map", np.full(clean.shape, np.nan))
+                        if changed.size > 0:
+                            with Pool(numthreads) as mypool:
+                                r["map"][changed] = smooth_residual_rows(
+                                    clean[changed], *[r[key][changed] for key in ("wavelengths", "noise", "bad_pixels",
+                                                                                  "star_model", "stellar_features")],
+                                    nodes=nodes, mppool=mypool)
+
+            # 2. star subtraction and extraction in each roll
+            new = {det: ([], []) for det in detectors}
+            for label, roll in rolls.items():
+                ref = reference[label]
+                pixels = {key: np.concatenate([p[2][key] for p in near_reference[label]]) for key in near_reference[label][0][2]}
+                absorbed = evaluate_3dspline(pixels["ifux"][None, :], pixels["ifuy"][None, :], pixels["wavelengths"][None, :],
+                                             companion_files[ref], stellar_features=pixels["star"][None, :],
+                                             max_cores=numthreads)[0][0]
+                absorbed = np.split(np.nan_to_num(absorbed), np.cumsum([p[1].size for p in near_reference[label]])[:-1])
+                for det in detectors:
+                    maps = []  # subtracted in addition to the 3D spline of the reference
+                    for ((pixel_det, dither), index, _), correction in zip(near_reference[label], absorbed):
+                        if pixel_det == det:
+                            shape = fits.getdata(roll["cal_files"][det][dither], "SCI").shape
+                            subtract_map = (residuals[other[label], det, dither]["map"].copy() if subtract_residuals
+                                            else np.zeros(shape))
+                            subtract_map.reshape(-1)[index] -= correction
+                            maps.append(subtract_map)
+                    noise_maps = None
+                    if subtract_residuals and smooth_nodes is None:
+                        others = [residuals[other[label], det, k] for k in range(len(maps))]
+                        noise_maps = [np.where(np.isfinite(r["residual"]), r["noise"], 0) for r in others]
+                    xy = roll["companion_xy"]
+                    x_vec, y_vec = (x_vecs[label], y_vecs[label]) if full else [c + 0.05 * np.arange(-1, 2) for c in xy]
+                    program, sequence = os.path.basename(roll["cal_files"][det][0]).split("_")[:2]
+                    grating = fits.getheader(roll["cal_files"][det][0])["GRATING"].strip()
+                    stem = os.path.join(roll["out_dir"], f"{program}_{sequence}_{det}_{grating}_{name}")
+                    with Pool(numthreads) as mypool:
+                        cube_extraction(roll["cal_files"][det], roll["utils_dir"], roll["out_dir"], roll["contnorm"][det],
+                                        mode="ASDI", suffix=name, x_vec=x_vec, y_vec=y_vec, aper_radius=aper_radius,
+                                        coords_filename=roll.get("coords_filename"),
+                                        coords_filename_filter=roll.get("coords_filename_filter"),
+                                        ASDI_contnorm_3dspline_filename=rolls[ref]["spline3d_files"][0],
+                                        ASDI_starsub_3dspline_filename=rolls[ref]["spline3d_files"][1], mppool=mypool,
+                                        targetname=targetname, use_stpsf=False, use_breadspsf=use_breadspsf, overwrite=True,
+                                        load_pickle=False, save_pickle=False, slice_distortion=slice_distortion,
+                                        subtract_maps=maps, subtract_maps_noise=noise_maps, only_rows_near_grid=not full,
+                                        starsub_3dspline_filename=roll["spline3d_files"][1])
+                    extract_spectrum(stem + "_cube.fits", stem + "_1dspectrum.fits", tuple(xy), extract_speckles=full)
+                    with fits.open(stem + "_1dspectrum.fits") as hdulist:
+                        new[det][0].append(hdulist["FLUX_MJy"].data.astype(float))
+                        new[det][1].append(hdulist["ERR_MJy"].data.astype(float))
+                        wvs[det] = hdulist["WAVE"].data.astype(float)
+                    if label != labels[-1]:
                         continue
-                    r = residuals[label, det, dither]
-                    clean = r["residual"].copy()
-                    clean.reshape(-1)[index] -= companion_left
-                    if smooth_nodes is None:
-                        r["map"] = clean
-                        continue
-                    # the first time, all the rows; then only those with the companion
-                    changed = np.unique(index // clean.shape[1]) if "map" in r else np.arange(clean.shape[0])
-                    nodes = Spline1D(np.linspace(np.nanmin(r["wavelengths"]), np.nanmax(r["wavelengths"]), smooth_nodes),
-                                     basis="catmull_rom")
-                    r.setdefault("map", np.full(clean.shape, np.nan))
-                    if changed.size > 0:
-                        with Pool(numthreads) as mypool:
-                            r["map"][changed] = smooth_residual_rows(
-                                clean[changed], *[r[key][changed] for key in ("wavelengths", "noise", "bad_pixels",
-                                                                              "star_model", "stellar_features")],
-                                nodes=nodes, mppool=mypool)
-
-        # 2. star subtraction and extraction in each roll
-        new = {det: ([], []) for det in detectors}
-        for label, roll in rolls.items():
-            ref = reference[label]
-            pixels = {key: np.concatenate([p[2][key] for p in near_reference[label]]) for key in near_reference[label][0][2]}
-            absorbed = evaluate_3dspline(pixels["ifux"][None, :], pixels["ifuy"][None, :], pixels["wavelengths"][None, :],
-                                         companion_files[ref], stellar_features=pixels["star"][None, :],
-                                         max_cores=numthreads)[0][0]
-            absorbed = np.split(np.nan_to_num(absorbed), np.cumsum([p[1].size for p in near_reference[label]])[:-1])
+                    # average of the rolls
+                    flux, error = np.array(new[det][0]), np.array(new[det][1])
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        weights = np.where(np.isfinite(flux) & (error > 0), 1 / error ** 2, 0)
+                        flux = np.where(weights.sum(0) > 0, np.sum(weights * np.nan_to_num(flux), 0) / weights.sum(0), np.nan)
+                        errors[det] = np.where(weights.sum(0) > 0, 1 / np.sqrt(weights.sum(0)), np.nan)
+                    iterations[run][det].append(flux)
+            # change of the spectrum in this iteration
+            changes, models = [], []
             for det in detectors:
-                maps = []  # subtracted in addition to the 3D spline of the reference
-                for ((pixel_det, dither), index, _), correction in zip(near_reference[label], absorbed):
-                    if pixel_det == det:
-                        shape = fits.getdata(roll["cal_files"][det][dither], "SCI").shape
-                        subtract_map = (residuals[other[label], det, dither]["map"].copy() if subtract_residuals
-                                        else np.zeros(shape))
-                        subtract_map.reshape(-1)[index] -= correction
-                        maps.append(subtract_map)
-                noise_maps = None
-                if subtract_residuals and smooth_nodes is None:
-                    others = [residuals[other[label], det, k] for k in range(len(maps))]
-                    noise_maps = [np.where(np.isfinite(r["residual"]), r["noise"], 0) for r in others]
-                xy = roll["companion_xy"]
-                x_vec, y_vec = (x_vecs[label], y_vecs[label]) if full else [c + 0.05 * np.arange(-1, 2) for c in xy]
-                program, sequence = os.path.basename(roll["cal_files"][det][0]).split("_")[:2]
-                grating = fits.getheader(roll["cal_files"][det][0])["GRATING"].strip()
-                stem = os.path.join(roll["out_dir"], f"{program}_{sequence}_{det}_{grating}_{name}")
-                with Pool(numthreads) as mypool:
-                    cube_extraction(roll["cal_files"][det], roll["utils_dir"], roll["out_dir"], roll["contnorm"][det],
-                                    mode="ASDI", suffix=name, x_vec=x_vec, y_vec=y_vec, aper_radius=aper_radius,
-                                    coords_filename=roll.get("coords_filename"),
-                                    coords_filename_filter=roll.get("coords_filename_filter"),
-                                    ASDI_contnorm_3dspline_filename=rolls[ref]["spline3d_files"][0],
-                                    ASDI_starsub_3dspline_filename=rolls[ref]["spline3d_files"][1], mppool=mypool,
-                                    targetname=targetname, use_stpsf=False, use_breadspsf=use_breadspsf, overwrite=True,
-                                    load_pickle=False, save_pickle=False, slice_distortion=slice_distortion,
-                                    subtract_maps=maps, subtract_maps_noise=noise_maps, only_rows_near_grid=not full,
-                                    starsub_3dspline_filename=roll["spline3d_files"][1])
-                extract_spectrum(stem + "_cube.fits", stem + "_1dspectrum.fits", tuple(xy), extract_speckles=full)
-                with fits.open(stem + "_1dspectrum.fits") as hdulist:
-                    new[det][0].append(hdulist["FLUX_MJy"].data.astype(float))
-                    new[det][1].append(hdulist["ERR_MJy"].data.astype(float))
-                    wvs[det] = hdulist["WAVE"].data.astype(float)
-                if label != labels[-1]:
-                    continue
-                # average of the rolls
-                flux, error = np.array(new[det][0]), np.array(new[det][1])
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    weights = np.where(np.isfinite(flux) & (error > 0), 1 / error ** 2, 0)
-                    flux = np.where(weights.sum(0) > 0, np.sum(weights * np.nan_to_num(flux), 0) / weights.sum(0), np.nan)
-                    errors[det] = np.where(weights.sum(0) > 0, 1 / np.sqrt(weights.sum(0)), np.nan)
-                iterations[det].append(flux)
-        # change of the spectrum in this iteration
-        changes = []
-        for det in detectors:
-            previous_wv, previous = spectra[det]
-            good = np.isfinite(previous)
-            difference = iterations[det][-1] - np.interp(wvs[det], previous_wv[good], previous[good])
-            changes.append(f"{det} {1e12 * np.sqrt(np.nanmean(difference ** 2)):.2f}")
-            if iteration == n_iter and np.sqrt(np.nanmean(difference ** 2)) > 0.1 * np.nanmedian(errors[det]):
-                warnings.warn(f"{name} {det}: not converged, the last spectrum differs from its companion model by more "
-                              f"than 10% of the errors. Use more iterations.")
-            # the spectrum is not extracted at the very edges of the band, where the data still contain the companion: the
-            # starting spectrum is kept there
-            good = np.isfinite(iterations[det][-1])
-            edges = (wvs[det] < wvs[det][good][0]) | (wvs[det] > wvs[det][good][-1])
-            start_wv, start_flux = start_spectrum[det]
-            start_good = np.isfinite(start_flux)
-            start_values = np.interp(wvs[det], start_wv[start_good], start_flux[start_good], left=np.nan, right=np.nan)
-            spectra[det] = (wvs[det], np.where(edges, start_values, iterations[det][-1]))
-        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {name}: {(time.time() - start_time) / 60:.1f} min; rms change of "
-              f"the companion spectrum (uJy): {', '.join(changes)}", flush=True)
+                previous_wv, previous = spectra[det]
+                good = np.isfinite(previous)
+                models.append(np.interp(wvs[det], previous_wv[good], previous[good], left=np.nan, right=np.nan))
+                difference = iterations[run][det][-1] - models[-1]
+                changes.append(f"{det} {1e12 * np.sqrt(np.nanmean(difference ** 2)):.2f}")
+                if two_starts is None and last and np.sqrt(np.nanmean(difference ** 2)) > 0.1 * np.nanmedian(errors[det]):
+                    warnings.warn(f"{name} {det}: not converged, the last spectrum differs from its companion model by more "
+                                  f"than 10% of the errors. Use more iterations.")
+                # the spectrum is not extracted at the very edges of the band, where the data still contain the companion: the
+                # starting spectrum is kept there
+                good = np.isfinite(iterations[run][det][-1])
+                edges = (wvs[det] < wvs[det][good][0]) | (wvs[det] > wvs[det][good][-1])
+                start_wv, start_flux = start_spectrum[det]
+                start_good = np.isfinite(start_flux)
+                start_values = np.interp(wvs[det], start_wv[start_good], start_flux[start_good], left=np.nan, right=np.nan)
+                spectra[det] = (wvs[det], np.where(edges, start_values, iterations[run][det][-1]))
+            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {name}: {(time.time() - start_time) / 60:.1f} min; rms change of "
+                  f"the companion spectrum (uJy): {', '.join(changes)}", flush=True)
+            if last:
+                break
+
+            # jump ahead: with 3 iterations or more, the model of the next one is extrapolated: the weighted sum of the last
+            # spectra (weights that sum to 1) that minimizes the combined change (out - in)
+            history[run][0].append(np.concatenate(models))
+            history[run][1].append(np.concatenate([iterations[run][det][-1] for det in detectors]))
+            inputs, outputs = [np.array(h[-6:]) for h in history[run]]
+            if len(outputs) >= 3:
+                good = np.isfinite(inputs).all(axis=0) & np.isfinite(outputs).all(axis=0)
+                steps = (outputs - inputs)[:, good]
+                products = np.dot(steps, steps.T)
+                products += 1e-10 * np.trace(products) * np.eye(len(steps))
+                weights = np.linalg.solve(products, np.ones(len(steps)))
+                jump = np.concatenate([spectra[det][1] for det in detectors])
+                jump[good] = np.dot(weights / weights.sum(), outputs[:, good])
+                for det, values in zip(detectors, np.split(jump, np.cumsum([wvs[det].size for det in detectors])[:-1])):
+                    spectra[det] = (wvs[det], values)
+
+        if last:
+            break
+        if two_starts is not None:
+            # difference between the two runs, relative to the starting spectrum. It has no noise: the data are the same.
+            start_difference, fractions = {}, []
+            for det in detectors:
+                start_difference[det] = iterations["_bright"][det][-1] - iterations["_faint"][det][-1]
+                fractions.append(np.sqrt(np.nanmean(start_difference[det] ** 2) / np.nanmean(start[det][1] ** 2)))
+            converged = max(fractions) < tolerance
+            print(f"{suffix}_it{iteration}: too bright - too faint = " + ", ".join(
+                f"{det} {100 * fraction:.2f}%" for det, fraction in zip(detectors, fractions)) +
+                f" of the starting spectrum (rms){': converged' if converged else ''}", flush=True)
+    if two_starts is not None and not converged:
+        warnings.warn(f"{suffix}: NOT CONVERGED after {n_iter} iterations: the spectra started too faint and too bright still "
+                      f"differ by more than {100 * tolerance:g}% of the starting spectrum. The flux depends on the start; see "
+                      "start_difference (START_DIFF_MJy).")
 
     results = {}
     grating = fits.getheader(rolls[labels[0]]["cal_files"][detectors[0]][0])["GRATING"].strip()
     for det in detectors:
         model_wv, model_flux = model[det]
         good = np.isfinite(model_flux)
-        results[det] = dict(wv=wvs[det], flux=iterations[det][-1], error=errors[det],
+        results[det] = dict(wv=wvs[det], flux=iterations[""][det][-1], error=errors[det],
                             model=np.interp(wvs[det], model_wv[good], model_flux[good], left=np.nan, right=np.nan),
-                            iterations=np.array(iterations[det]))
-        hdulist = fits.HDUList([fits.PrimaryHDU()] + [fits.ImageHDU(results[det][key], name=hdu_name) for key, hdu_name in (
-            ("wv", "WAVE"), ("flux", "FLUX_MJy"), ("error", "ERR_MJy"), ("model", "MODEL_MJy"), ("iterations", "ITERATIONS"))])
-        hdulist[0].header["GRATING"], hdulist[0].header["N_ITER"] = grating, n_iter
+                            iterations=np.array(iterations[""][det]))
+        keys = [("wv", "WAVE"), ("flux", "FLUX_MJy"), ("error", "ERR_MJy"), ("model", "MODEL_MJy"), ("iterations", "ITERATIONS")]
+        if two_starts is not None:
+            faint, bright = [np.array(iterations[run][det]).reshape(-1, wvs[det].size) for run in ("_faint", "_bright")]
+            results[det].update(iterations=np.vstack([(faint + bright) / 2, results[det]["iterations"]]), converged=converged,
+                                iterations_faint=faint, iterations_bright=bright, start_difference=start_difference[det])
+            keys += [("iterations_faint", "ITER_FAINT"), ("iterations_bright", "ITER_BRIGHT"),
+                     ("start_difference", "START_DIFF_MJy")]
+        hdulist = fits.HDUList([fits.PrimaryHDU()] + [fits.ImageHDU(results[det][key], name=hdu_name) for key, hdu_name in keys])
+        hdulist[0].header["GRATING"], hdulist[0].header["N_ITER"] = grating, iteration
+        if two_starts is not None:
+            hdulist[0].header["CONVERGE"] = (bool(converged), "spectra from two starts agree within TOLERANC")
+            hdulist[0].header["TOLERANC"] = (tolerance, "rms difference / rms of the starting spectrum")
         hdulist[0].header["RESSUB"] = (subtract_residuals, "residuals of the other roll subtracted")
         hdulist.writeto(os.path.join(rolls[labels[0]]["out_dir"], f"{suffix}_{det}_1dspectrum.fits"), overwrite=True)
     return results
