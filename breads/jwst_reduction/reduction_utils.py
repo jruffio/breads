@@ -3429,7 +3429,7 @@ def fit_companion_3dspline(pixels, stamps, spline3d, reg_std_map, wv_ref, compan
 
 
 def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs2"), n_iter=10, suffix="ADI",
-                      subtract_residuals=False, smooth_nodes=40, subtract_OWA=0.3, x_vecs=None, y_vecs=None,
+                      sdi=False, subtract_residuals=False, smooth_nodes=40, subtract_OWA=0.3, x_vecs=None, y_vecs=None,
                       numthreads=1, slice_distortion=True, aper_radius=0.15, use_breadspsf=True):
     """
     Spectrum of a companion with ADI (two rolls) or SDI (one roll), with an iterative correction of the
@@ -3458,7 +3458,7 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
     Parameters
     ----------
     rolls : dict {label: dict}
-        Two rolls for ADI, one for SDI. Keys of each roll:
+        Two rolls for ADI, one or two for SDI. Keys of each roll:
         "cal_files": {"nrs1": list, "nrs2": list}, the files of the 3D spline fit;
         "utils_dir", "out_dir": folders (intermediate products; cubes and spectra);
         "contnorm": {"nrs1": file, "nrs2": file}, combined 1D stellar spectra;
@@ -3477,8 +3477,11 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
         last iteration is like the others. n_iter=1: one iteration with start_spectrum as the companion model.
     suffix : str
         Used in the names of the products: <suffix>_it<k>.
+    sdi : bool
+        If True, SDI in both rolls: the star of each roll is modelled with its own 3D spline, not the one of the other
+        roll, and the two spectra are averaged. With one roll, it is always SDI.
     subtract_residuals : bool
-        ADI only: also subtract the residuals of the other roll (needs the same dithers).
+        Also subtract the residuals of the other roll (needs two rolls with the same dithers).
     smooth_nodes : int or None
         Nodes of the splines that smooth these residuals along the wavelengths (smooth_residual_rows). None: not
         smoothed, and their noise is added to the noise of the data.
@@ -3499,8 +3502,9 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
     """
     labels = list(rolls)
     if len(labels) not in (1, 2) or (subtract_residuals and len(labels) != 2):
-        raise ValueError("rolls: two rolls for ADI, one for SDI (without subtract_residuals).")
-    reference = dict(zip(labels, labels[::-1]))  # roll whose 3D spline models the star (SDI: the same)
+        raise ValueError("rolls: two rolls for ADI or subtract_residuals, one or two for SDI.")
+    other = dict(zip(labels, labels[::-1]))  # roll whose residuals are subtracted
+    reference = dict(zip(labels, labels)) if sdi else other  # roll whose 3D spline models the star
     if subtract_residuals:
         for det in detectors:
             dithers = [[os.path.basename(f).split("_")[2] for f in rolls[label]["cal_files"][det]] for label in labels]
@@ -3647,14 +3651,14 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
                 for ((pixel_det, dither), index, _), correction in zip(near_reference[label], absorbed):
                     if pixel_det == det:
                         shape = fits.getdata(roll["cal_files"][det][dither], "SCI").shape
-                        subtract_map = (residuals[ref, det, dither]["map"].copy() if subtract_residuals
+                        subtract_map = (residuals[other[label], det, dither]["map"].copy() if subtract_residuals
                                         else np.zeros(shape))
                         subtract_map.reshape(-1)[index] -= correction
                         maps.append(subtract_map)
                 noise_maps = None
                 if subtract_residuals and smooth_nodes is None:
-                    noise_maps = [np.where(np.isfinite(residuals[ref, det, k]["residual"]), residuals[ref, det, k]["noise"], 0)
-                                  for k in range(len(maps))]
+                    others = [residuals[other[label], det, k] for k in range(len(maps))]
+                    noise_maps = [np.where(np.isfinite(r["residual"]), r["noise"], 0) for r in others]
                 xy = roll["companion_xy"]
                 x_vec, y_vec = (x_vecs[label], y_vecs[label]) if full else [c + 0.05 * np.arange(-1, 2) for c in xy]
                 program, sequence = os.path.basename(roll["cal_files"][det][0]).split("_")[:2]
