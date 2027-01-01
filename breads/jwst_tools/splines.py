@@ -507,7 +507,8 @@ def _task_fit_3dspline(paras):
     return
 
 
-def _stamp_pixel_indices(spline3d, stamp_list, data, noise, wvs, scaled_x, scaled_y, bad_pixels, stellar_features):
+def _stamp_pixel_indices(spline3d, stamp_list, data, noise, wvs, scaled_x, scaled_y, bad_pixels, stellar_features,
+                         min_snr=-10):
     """
     Select, once for all the stamps, the pixels that each stamp fits (used by fit_3dspline with fast=True).
 
@@ -527,7 +528,7 @@ def _stamp_pixel_indices(spline3d, stamp_list, data, noise, wvs, scaled_x, scale
     good = (np.isfinite(bad_pixels.reshape(-1)) & np.isfinite(data.reshape(-1)) & np.isfinite(noise.reshape(-1)) &
             (noise.reshape(-1) != 0) & np.isfinite(w) & np.isfinite(stellar_features.reshape(-1)))
     with np.errstate(divide="ignore", invalid="ignore"):
-        good &= data.reshape(-1) / noise.reshape(-1) > -10
+        good &= data.reshape(-1) / noise.reshape(-1) > min_snr
     good &= (w > np.min(wv_nodes)) & (w < np.max(wv_nodes))  # wavelength test of Spline3D.stamp_extended_mask
     candidates = np.flatnonzero(good)
     del good
@@ -701,7 +702,7 @@ def radial_prior_3dspline(spline3d, x, y, wavelengths, data, noise, bad_pixels, 
 def fit_3dspline(dataobj, spline3d,
                  stellar_features=None,
                  threshold=10, reg_mean_map=None, reg_std_map=None,
-                 max_cores = 1, fast=True, solver="sparse", stamps=None):
+                 max_cores = 1, fast=True, solver="sparse", stamps=None, min_snr=-10):
     """
     Fit a 3D spline (x, y, wavelength) to the point cloud of an IFU data object, stamp by stamp.
 
@@ -737,6 +738,9 @@ def fit_3dspline(dataobj, spline3d,
 
     stamps : list or None
         Stamps to fit (some of spline3d.stamps()). None: all of them.
+    min_snr : float
+        Pixels with data / noise below this value are not fitted (default -10: strongly negative pixels are bad). Use
+        -np.inf for a model, which can be negative. Needs fast=True if it is not -10.
 
     If spline3d.flux_wv_power is not 0, the spline is fitted to data * (wavelengths / WV_REF)**flux_wv_power (noise
     scaled the same way; see breads.jwst_tools.spline3d): the parameters (and the priors reg_mean_map, reg_std_map)
@@ -830,6 +834,8 @@ def fit_3dspline(dataobj, spline3d,
     # The data, noise, stellar features etc. are in shared memory; only small objects are passed to each task.
     if solver not in ("fitfm", "sparse"):
         raise ValueError(f"Unknown solver '{solver}'. Use 'fitfm' or 'sparse'.")
+    if not fast and min_snr != -10:
+        raise ValueError("min_snr needs fast=True.")
     if not fast:
         args_list = [(stamp_ids, spline3d, threshold, reg_mean_map, reg_std_map, types_tuple, None, False, False,
                       solver) if solver != "fitfm" else
@@ -837,7 +843,7 @@ def fit_3dspline(dataobj, spline3d,
                      for stamp_ids in stamp_list]
     else:
         stamp_pixels = _stamp_pixel_indices(spline3d, stamp_list, data_np, noise_np, wvs_np, scaled_x_np, scaled_y_np,
-                                            bp_np, stellar_features_np)
+                                            bp_np, stellar_features_np, min_snr)
         args_list = []
         for stamp_ids, pixels in zip(stamp_list, stamp_pixels):
             if reg_mean_map is not None and reg_std_map is not None:

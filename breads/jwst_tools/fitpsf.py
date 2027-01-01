@@ -12,6 +12,7 @@ import matplotlib.gridspec as gridspec
 from astropy import constants as const
 from astropy import units as u
 from astropy.table import Table
+from scipy.ndimage import map_coordinates
 from scipy.interpolate import CloughTocher2DInterpolator, LinearNDInterpolator
 from scipy.spatial import Delaunay
 import hashlib
@@ -1050,9 +1051,13 @@ def plot_fitpsf_2d_results(dataobj, bestfit_model, residuals, wv0=None,
 
 
 def project_psf_model(dataobj, save_utils=False,centroid = None,OWA=None,spectrum_func=None,out_folder = "insert_psf",
-                     mode=None,mppool=None,use_breadspsf=None,interpgrid=None):
+                     mode=None,mppool=None,use_breadspsf=None,interpgrid=None,linear_interp=True):
     """Inserts a PSF model
     TODO: add documentation
+
+    linear_interp (mode "breadspsf" only): True (default), linear interpolation of the BreadsPSF between its samples. False:
+    cubic splines, as accurate as the interpolation of build_cube with linear_interp=False. With the linear one, the
+    spectrum extracted from a PSF x spectrum model is 0.6-0.7% too low (0.02 arcsec samples, G395H).
     Parameters
     ----------
     """
@@ -1137,7 +1142,28 @@ def project_psf_model(dataobj, save_utils=False,centroid = None,OWA=None,spectru
             myinterpgrid = interpgrid
         # w, y, x are 1D arrays of query points (e.g. from where_finite), same length
         query_pts = np.stack([w, (y-centroid_ifu[1]), (x-centroid_ifu[0])], axis=-1)  # shape (N_points, 3), order = (wave, y, x)
-        model_vec = myinterpgrid(query_pts)
+        if linear_interp or interpgrid is not None:
+            model_vec = myinterpgrid(query_pts)
+        else:
+            # cubic splines on the regular grid of the PSF, cut around the samples to limit the size
+            axes = [np.asarray(v, dtype=float) for v in (_wv_sampling, psf_Y_vec, psf_X_vec)]
+            cuts = []
+            for axis, points in zip(axes, query_pts.T):
+                inside = points[(points >= axis[0]) & (points <= axis[-1])]
+                if inside.size == 0:
+                    inside = axis[:1]
+                cuts.append(slice(max(np.searchsorted(axis, inside.min()) - 12, 0), np.searchsorted(axis, inside.max()) + 12))
+            samples = np.array(epsfs[tuple(cuts)], dtype=float)
+            missing = ~np.isfinite(samples)
+            samples[missing] = 0
+            index = [np.interp(points, axis[cut], np.arange(axis[cut].size), left=np.nan, right=np.nan)
+                     for points, axis, cut in zip(query_pts.T, axes, cuts)]
+            outside = ~np.isfinite(np.sum(index, axis=0))
+            index = np.nan_to_num(np.array(index))
+            model_vec = map_coordinates(samples, index, order=3, mode="nearest")
+            if missing.any():
+                outside |= map_coordinates(missing.astype(float), index, order=1, mode="nearest") > 0
+            model_vec[outside] = np.nan
 
         # wv0_slice = np.nanmedian(w)
         # x_grid, y_grid = np.meshgrid(psf_X_vec - centroid[0], psf_Y_vec - centroid[1])
