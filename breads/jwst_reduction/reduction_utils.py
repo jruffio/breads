@@ -2663,7 +2663,7 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                     N_pix_min=None, slice_distortion=None, subtract_maps=None, subtract_maps_noise=None,
                     only_rows_near_grid=False, starsub_3dspline_filename=None, memory=None):
     # memory: None (default) or a dict, empty the first time, to repeat the extraction with other subtract_maps and the same
-    # other arguments: the prepared exposures and the star model are kept in it and not read again. With mode "ASDI" and
+    # other arguments: the prepared exposures, star model and PSF values are kept in it. With mode "ASDI" and
     # only_rows_near_grid only.
     # starsub_3dspline_filename: star subtraction 3D spline of these data (compute_3dsplines or compute_3dsplines_joint):
     # the pixels that this fit rejected as bad are not used. None (default): they are used.
@@ -2937,7 +2937,7 @@ def cube_extraction(cal_files, utils_dir, out_dir, combined_contnorm_spec_filena
                      out_filename=build_cube_filename, overwrite=overwrite,
                      mppool=mppool, aper_radius=aper_radius,
                      debug_wv_range=None, N_pix_min=N_pix_min,
-                     linear_interp=False)
+                     linear_interp=False, psf_memory=None if memory is None else memory.setdefault("psf", {}))
 
     flux_cube, fluxerr_cube, x_grid, y_grid, wv_sampling = out
 
@@ -3534,8 +3534,8 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
         too faint and too bright, e.g. (0, 2). They stop when the two spectra agree (tolerance), or after n_iter iterations.
         The last iteration is then done once, with the average of the two as the companion model.
     tolerance : float
-        two_starts only: the two spectra agree if the rms of their difference, over the wavelengths of each detector, is
-        less than tolerance x the rms of start_spectrum, in each of 8 parts of the band of each detector.
+        two_starts only: the two spectra agree if they differ by less than tolerance x the median flux of start_spectrum (in
+        the detectors extracted) at every wavelength, e.g. 0.01 for 1%.
 
     residuals_only : str or None
         sdi with subtract_residuals only: label of a roll used only for its residuals. Its spectrum is not extracted, nor
@@ -3613,8 +3613,10 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
                     wavelengths, shape = dataobj.wavelengths, dataobj.data.shape
                     first_row = fits_3d[label]["file_ids"][os.path.basename(roll["cal_files"][det][dither])] * shape[0]
                     rows = slice(first_row, first_row + shape[0])
-                    # the pixels that the star fit used: not rejected, and with a star model (nan if the pixel was not fitted)
-                    bad_pixels = np.where(np.isfinite(hdulist["STARMODEL"].data[rows]), hdulist["BADPIX"].data[rows], np.nan)
+                    # fitted: pixels used by the last star fit (they have a star model), which the fit of the companion must use
+                    # too. bad_pixels: also without those rejected after that fit, e.g. the brightest ones of the companion.
+                    fitted = np.where(np.isfinite(hdulist["STARMODEL"].data[rows]), 1.0, np.nan)
+                    bad_pixels = fitted * hdulist["BADPIX"].data[rows]
                     psf = np.nan_to_num(project_psf_model(dataobj, mode="breadspsf", centroid=list(roll["companion_xy"]),
                                                           OWA=subtract_OWA, use_breadspsf=use_breadspsf,
                                                           linear_interp=False))
@@ -3626,7 +3628,7 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
                                                    (ifuy * scale > y0) & (ifuy * scale < y1))
                         pixels = {key: image.reshape(-1)[index].astype(float) for key, image in (
                             ("wavelengths", wavelengths), ("ifux", ifux), ("ifuy", ifuy), ("noise", dataobj.noise),
-                            ("bad_pixels", bad_pixels), ("psf", psf))}
+                            ("bad_pixels", fitted), ("psf", psf))}
                         pixels["star"] = fits_3d[which]["star_func"](pixels["wavelengths"])
                         pixel_list.append(((det, dither), index, pixels))
                     if subtract_residuals and det in detectors:
@@ -3653,6 +3655,7 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
             raise ValueError("two_starts: one factor below 1 (too faint) and one above 1 (too bright).")
         # The two starts also have different shapes (waves of +-50%, 1.5 periods per detector): their difference must have all the
         # slow spectral shapes to show that they are forgotten. A detector that is not extracted keeps start_spectrum.
+        reference_flux = np.nanmedian(np.abs(np.concatenate([start[det][1] for det in detectors])))
         wave = {det: 1 + 0.5 * np.sin(3 * np.pi * (wv - wv[0]) / np.ptp(wv)) for det, (wv, _) in start.items()}
         runs = {run: {det: (wv, flux * factor * wave[det] if det in detectors else flux)
                       for det, (wv, flux) in start.items()}
@@ -3759,6 +3762,7 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
                                         load_pickle=False, save_pickle=False, slice_distortion=slice_distortion,
                                         subtract_maps=maps, subtract_maps_noise=noise_maps, only_rows_near_grid=not full,
                                         memory=None if full else memories[label, det],
+                                        N_pix_min=None if full else 10,
                                         starsub_3dspline_filename=roll["spline3d_files"][1])
                     extract_spectrum(stem + "_cube.fits", stem + "_1dspectrum.fits", tuple(xy), extract_speckles=full)
                     with fits.open(stem + "_1dspectrum.fits") as hdulist:
@@ -3785,8 +3789,8 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
                 if two_starts is None and last and np.sqrt(np.nanmean(difference ** 2)) > 0.1 * np.nanmedian(errors[det]):
                     warnings.warn(f"{name} {det}: not converged, the last spectrum differs from its companion model by more "
                                   f"than 10% of the errors. Use more iterations.")
-                # the spectrum is not extracted at the edges of the detector, where the data still contain the companion: nan, i.e.
-                # interpolated between the detectors, and constant at the ends of the band (not the start, never updated there)
+                # where no spectrum is extracted (ends of the detectors): nan, i.e. interpolated between the detectors, and constant
+                # at the ends of the band (not the start, which would never be updated there)
                 good = np.isfinite(iterations[run][det][-1])
                 edges = (wvs[det] < wvs[det][good][0]) | (wvs[det] > wvs[det][good][-1])
                 spectra[det] = (wvs[det], np.where(edges, np.nan, iterations[run][det][-1]))
@@ -3814,20 +3818,18 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
         if last:
             break
         if two_starts is not None:
-            # difference between the two runs, relative to the starting spectrum. It has no noise: the data are the same.
-            start_difference, fractions = {}, []
+            # difference between the two runs, at each wavelength. It has no noise: the data are the same.
+            start_difference, fractions = {}, []  # fractions: largest difference over the wavelengths
             for det in detectors:
                 start_difference[det] = iterations["_bright"][det][-1] - iterations["_faint"][det][-1]
-                # the worst of 8 wavelength bins of the detector: one slow part of the band must not hide in the average
-                bins = np.array_split(start_difference[det][np.isfinite(start_difference[det])], 8)
-                fractions.append(max(np.sqrt(np.mean(q ** 2)) for q in bins) / np.sqrt(np.nanmean(start[det][1] ** 2)))
+                fractions.append(np.nanmax(np.abs(start_difference[det])) / reference_flux)
             converged = max(fractions) < tolerance
-            print(f"{suffix}_it{iteration}: too bright - too faint = " + ", ".join(
+            print(f"{suffix}_it{iteration}: largest |too bright - too faint| = " + ", ".join(
                 f"{det} {100 * fraction:.2f}%" for det, fraction in zip(detectors, fractions)) +
-                f" of the starting spectrum (rms, worst part of the band){': converged' if converged else ''}", flush=True)
+                f" of the median flux of start_spectrum ({1e12 * reference_flux:.0f} uJy){': converged' if converged else ''}", flush=True)
     if two_starts is not None and not converged:
         warnings.warn(f"{suffix}: NOT CONVERGED after {n_iter} iterations: the spectra started too faint and too bright still "
-                      f"differ by more than {100 * tolerance:g}% of the starting spectrum. The flux depends on the start; see "
+                      f"differ by more than {100 * tolerance:g}% of its median flux. The flux depends on the start; see "
                       "start_difference (START_DIFF_MJy).")
 
     results = {}
@@ -3849,7 +3851,7 @@ def iterative_adi_sdi(rolls, targetname, start_spectrum, detectors=("nrs1", "nrs
         hdulist[0].header["GRATING"], hdulist[0].header["N_ITER"] = grating, iteration
         if two_starts is not None:
             hdulist[0].header["CONVERGE"] = (bool(converged), "spectra from two starts agree within TOLERANC")
-            hdulist[0].header["TOLERANC"] = (tolerance, "rms difference / rms of the starting spectrum")
+            hdulist[0].header["TOLERANC"] = (tolerance, "largest difference / median start_spectrum")
         hdulist[0].header["RESSUB"] = (subtract_residuals, "residuals of the other roll subtracted")
         hdulist.writeto(os.path.join(rolls[labels[0]]["out_dir"], f"{suffix}_{det}_1dspectrum.fits"), overwrite=True)
     return results

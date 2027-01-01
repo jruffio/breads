@@ -41,12 +41,13 @@ def _build_cube_task(inputs):
     ny,nx = ifux_grid.shape
     mfflux_arr = np.full_like(ifux_grid,np.nan)
     mffluxerr_arr = np.full_like(ifux_grid,np.nan)
+    psf_values = []  # (row, column, pixels, PSF values at these pixels) of each grid point, for psf_memory of build_cube
 
     psf_interp = _interp_psf(psf_interp_paras)
 
     if psf_interp is None:
         print("WARNING psf_interp_paras is None")
-        return mfflux_arr,mffluxerr_arr
+        return mfflux_arr,mffluxerr_arr,psf_values
 
     for k in range(ny):
         for l in range(nx):
@@ -72,6 +73,7 @@ def _build_cube_task(inputs):
 
                 Zerr_fin = Zerr[where_finite]
                 M = psf_interp(X_fin - ra, Y_fin - dec)
+                psf_values.append((k, l, where_finite[0], M))
 
                 deno = np.nansum(M ** 2 / Zerr_fin ** 2)
                 mfflux = np.nansum(M * Z_fin / Zerr_fin ** 2) / deno
@@ -87,7 +89,7 @@ def _build_cube_task(inputs):
                 mfflux_arr[k,l] = mfflux
                 mffluxerr_arr[k,l] = mffluxerr * noise_factor
 
-    return mfflux_arr,mffluxerr_arr
+    return mfflux_arr,mffluxerr_arr,psf_values
 
 def _interp_psf(paras):
     """ Interpolate PSF
@@ -128,11 +130,14 @@ def build_cube(dataobj,
                psfs=None, psfX = None, psfY = None,flipx=False,
                out_filename=None,overwrite=False,
                linear_interp=True, mppool=None, aper_radius=0.5,
-               debug_wv_range=None, N_pix_min=None):
+               debug_wv_range=None, N_pix_min=None, psf_memory=None):
     """ Build a datacube by fitting a PSF at every wavelength and location
 
     Parameters
     ----------
+    psf_memory : dict or None
+        None (default), or a dict, empty the first time, to build again the same cube from other data (same coordinates, grid,
+        PSF, noise and good pixels): the PSF values at the pixels, which take most of the time, are kept in it. Not with STPSF.
 
     Returns
     -------
@@ -257,13 +262,27 @@ def build_cube(dataobj,
                        None if _area is None else _area[:, wv_id]])
 
     #step 2 map _build_cube_task over input list
-    if mppool is None:
+    if psf_memory is not None and use_stpsf:
+        raise ValueError("psf_memory cannot be used with STPSF.")
+    if psf_memory:
+        # same sums as in _build_cube_task, with the PSF values already computed
+        for wv_id, points in enumerate(psf_memory["values"]):
+            for k, l, pixels, M in points:
+                z, e = _d[pixels, debug_init + wv_id], _e[pixels, debug_init + wv_id]
+                if not np.isfinite(z * e * _bp[pixels, debug_init + wv_id]).all():
+                    raise ValueError("psf_memory: the good pixels have changed.")
+                deno = np.nansum(M ** 2 / e ** 2)
+                flux = np.nansum(M * z / e ** 2) / deno
+                flux_cube[debug_init + wv_id, k, l] = flux
+                fluxerr_cube[debug_init + wv_id, k, l] = np.nanstd((z - flux * M) / e) / np.sqrt(deno)
+    elif mppool is None:
         print(f"\tPerforming serial _build_cube_task at {debug_end - debug_init} wavelengths.")
 
         outputs = []
         # Iterate calculation serially, also showing a progress bar of percentage completion
         for j,inp in enumerate(progressbar.progressbar(inputs, min_poll_interval=1)):
-            mfflux_arr,mffluxerr_arr = _build_cube_task(inp)
+            outputs.append(_build_cube_task(inp))
+            mfflux_arr,mffluxerr_arr,_ = outputs[-1]
             flux_cube[debug_init+j, :, :] = mfflux_arr
             fluxerr_cube[debug_init+j, :, :] = mffluxerr_arr
     else:
@@ -274,9 +293,12 @@ def build_cube(dataobj,
         #step 3 iterate over outputs and save values
         for j, inp in enumerate(inputs):
             rprint('cubing outputs... id: {} wave: {}'.format(debug_init+j,dataobj.wv_sampling[debug_init+j]))
-            mfflux_arr,mffluxerr_arr = outputs[j]
+            mfflux_arr,mffluxerr_arr,_ = outputs[j]
             flux_cube[debug_init+j, :, :] = mfflux_arr
             fluxerr_cube[debug_init+j, :, :] = mffluxerr_arr
+
+    if psf_memory is not None and not psf_memory:
+        psf_memory["values"] = [output[2] for output in outputs]
 
     if out_filename is not None:
         if debug_init != 0 or debug_end != np.size(dataobj.wv_sampling):
